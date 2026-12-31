@@ -7,11 +7,11 @@ set "PY=%USERPROFILE%\.workbuddy\binaries\python\envs\default\Scripts\python.exe
 if not exist "%PY%" set "PY=python"
 
 echo [VoicePilot] python: %PY%
-echo [VoicePilot] starting voice assistant (mic + speaker)...
+echo [VoicePilot] starting live voice loop (say: Hey Buddy)...
 echo [VoicePilot] close this window or press Ctrl+C to stop.
 echo.
 
-"%PY%" -u voice_assistant.py %*
+"%PY%" -u live.py --live %*
 echo.
 echo [VoicePilot] stopped.
 pause

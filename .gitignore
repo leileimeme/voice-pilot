@@ -17,3 +17,15 @@ asr/voice_loop.out
 mcp/tokens_new.html
 shot*.png
 ear/
+
+# 大件缓存 / 运行产物（不要进仓库）
+.cache/
+logs/
+tts_cache/_*
+tts_cache/edge_wav/
+tts_cache/kokoro_test/
+asr/test/
+asr/tts_samples/
+*.mp3
+*.wav
+!tts_cache/natural/*.wav

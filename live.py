@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""VoicePilot 实时对话引擎（<2 秒反馈的关键层）。
+
+设计（借鉴 Skydive / MiniSkydive / Freedive 的共同点）：
+  1. 本地快路径优先：常见指令（开应用/开网页/搜索/锁屏/静音/音量）毫秒级做完，不进大模型。
+  2. 立即回声：识别出文字后立刻说「好的，收到」，在模型思考时用「让我想一下」顶上。
+  3. 流式规划：需要大模型时用 stream=True（并关掉深度思考），拿到第一句就播（不等整段）。
+  4. 唤醒词：喊「Hey Buddy」才应答；说完一句后 25 秒内可继续说（免再喊）。
+  5. 静默：说「安静 / 别说了 / 不需要」立刻闭麦并闭嘴；再说 Hey Buddy 恢复。
+  6. 防自听：喇叭在播时麦克风静音门控，播完再等 0.2s 才重新听。
+  7. 全程埋点：每句话记录 t_asr / t_ack / t_first_audio / t_actionable，输出 p50/p95。
+
+用法：
+    python live.py --live                # 麦克风实时对话（推荐，start-voice.bat 默认走这个）
+    python live.py --once "打开记事本"    # 文本测试一句（不走麦克风）
+    python live.py --bench               # 跑内置延迟基准（无需麦克风）
+    python live.py --simulate a.wav      # 把音频文件当麦克风输入跑一遍唤醒+对话（自测用）
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "mcp"))
+sys.path.insert(0, str(ROOT / "asr"))
+
+import fastcore  # noqa: E402
+
+METRICS = ROOT / "logs" / "metrics.jsonl"
+CONF = ROOT / "config.json"
+
+
+# ---------------------------------------------------------------------------
+# 配置（模型 / 语音）
+# ---------------------------------------------------------------------------
+def load_config() -> dict:
+    cfg = {
+        "llm": {
+            "model": "glm-5.3-flash",          # 首字 ~0.95s（3 模型基准里最快最稳）
+            "fallback_model": "deepseek-v4.1-flash",  # 主模型失败/超时切它
+            "base_url": "https://xn--ai-xg4e312c.com/v1",
+            "api_key": "",
+            "timeout_s": 15,
+            "budget_s": 2.0,            # 硬预算：到点还没说完就先播已到的部分/兜底
+            "reasoning_effort": "none",   # 关掉深度思考：首字 ~1.0s 而不是 2.4s
+            "max_tokens": 60,
+        },
+        "voice": {"rate": 3},
+        "wake": {
+            "words": ["hey buddy", "heybuddy", "hey buddy", "嘿 buddy", "嘿巴迪", "嗨 buddy", "hey 巴迪"],
+            "followup_s": 25,        # 唤醒后多久免唤醒
+            "ack_text": "好的，收到。",
+            "think_text": "让我想一下，请稍等。",
+            "wake_reply": "我在。",
+            "silent_text": "好的，我安静。",
+            "echo_delay_s": 0.15,
+            "budget_text": "这个我还没想好，你等会儿再问我。",
+        },
+        "audio": {"threshold": 0.012, "silence_s": 0.55, "min_speech_s": 0.25,
+                  "gate_tail_s": 0.35, "interrupt_threshold": 0.02, "interrupt_max_s": 1.6},
+    }
+    # 从 WorkBuddy 模型配置取 Key/地址（用户已配好的灵绘AI）
+    try:
+        mp = Path.home() / ".workbuddy" / "models.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))["models"][0]
+        cfg["llm"]["base_url"] = m["url"].rsplit("/chat", 1)[0]
+        cfg["llm"]["api_key"] = m["apiKey"]
+    except Exception:
+        pass
+    if CONF.exists():
+        try:
+            user = json.loads(CONF.read_text(encoding="utf-8"))
+            for k, v in user.items():
+                if isinstance(v, dict):
+                    cfg.setdefault(k, {}).update(v)
+                else:
+                    cfg[k] = v
+        except Exception:
+            pass
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# 大模型：流式，拿第一句就返回给播报
+# ---------------------------------------------------------------------------
+SYSTEM_PROMPT = (
+    "你是坐在用户电脑里的语音助手，用大白话聊天："
+    "最多两句、不超过30字；不说术语、不念步骤、不用markdown；"
+    "让你做事时先说一句你要做什么，不要反问；不知道就直说不知道。"
+)
+
+
+def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = None,
+               cancel=None, model: str | None = None, state: dict | None = None,
+               peers: list | None = None) -> tuple[str, dict]:
+    """流式调用模型，按句回调 on_sentence(句子) 让 TTS 立刻开播。
+
+    deadline: 绝对时间（time.time()）；到点立刻收手（已播句子照播，没播的丢弃）。
+    cancel:   外部取消（有 .is_set() 即可；新指令/「安静」时置位）。
+    state:    可选，实时写 first_ms（竞速用，能第一时看到谁先出字）。
+    返回 (完整文本, meta)；meta 里有 model / first_ms / ms / sentences / aborted / error。
+    """
+    import socket
+    lc = cfg["llm"]
+    body = {
+        "model": model or lc["model"],
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                     {"role": "user", "content": user_text}],
+        "max_tokens": lc.get("max_tokens", 60),
+        "stream": True,
+        "temperature": 0.5,
+    }
+    if lc.get("reasoning_effort"):
+        body["reasoning_effort"] = lc["reasoning_effort"]
+    host = lc["base_url"].split("//", 1)[1].split("/", 1)[0]
+    path = "/" + lc["base_url"].split("//", 1)[1].split("/", 1)[1] + "/chat/completions"
+    t_start = time.time()
+    meta = {"model": body["model"], "first_ms": None, "ms": 0, "sentences": 0,
+            "aborted": None, "error": None}
+    if state is None:
+        state = {}
+    state["first"] = False
+    state["buf"] = ""
+    conn = http.client.HTTPSConnection(host, 443, timeout=lc.get("timeout_s", 15))
+    buf, full = "", ""
+
+    def budget_left() -> float | None:
+        return None if deadline is None else deadline - time.time()
+
+    try:
+        conn.request("POST", path, json.dumps(body).encode(), {
+            "Authorization": "Bearer " + lc["api_key"],
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        })
+        r = conn.getresponse()
+        if r.status != 200:
+            raise RuntimeError(f"HTTP {r.status}: {r.read()[:200]!r}")
+        while True:
+            if cancel is not None and cancel.is_set():
+                meta["aborted"] = "cancel"
+                break
+            left = budget_left()
+            if left is not None and left <= 0:
+                meta["aborted"] = "budget"
+                break
+            try:
+                if left is not None:
+                    conn.sock.settimeout(max(0.05, min(left, 3.0)))
+                raw = r.readline()
+            except (socket.timeout, TimeoutError, OSError):
+                meta["aborted"] = "budget" if (deadline and time.time() >= deadline) else "timeout"
+                break
+            if not raw:
+                break
+            line = raw.decode("utf-8", "ignore").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                j = json.loads(payload)
+            except Exception:
+                continue
+            delta = ((j.get("choices") or [{}])[0].get("delta") or {})
+            piece = delta.get("content") or ""
+            if piece:
+                if meta["first_ms"] is None:
+                    meta["first_ms"] = round((time.time() - t_start) * 1000)
+                    state["first"] = True
+                    for p in (peers or []):
+                        if p is not state:
+                            p["cancel"].set()
+                buf += piece
+                full += piece
+                state["buf"] = full
+                while True:
+                    m = re.search(r"[。！？!?\n]", buf)
+                    if not m:
+                        break
+                    sent, buf = buf[:m.end()], buf[m.end():]
+                    if sent.strip():
+                        meta["sentences"] += 1
+                        state["first"] = True
+                        on_sentence(sent.strip())
+        # 尾巴（没标点的剩余）：只有没被中止才补播，避免播半句
+        if buf.strip() and meta["aborted"] is None and not (cancel is not None and cancel.is_set()):
+            meta["sentences"] += 1
+            state["first"] = True
+            on_sentence(buf.strip())
+    except Exception as e:
+        meta["error"] = str(e)[:120]
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    meta["ms"] = round((time.time() - t_start) * 1000)
+    meta["full"] = full
+    state["meta"] = meta
+    return full, meta
+
+
+# ---------------------------------------------------------------------------
+# 唤醒词：喊「Hey Buddy」。ASR 会把它听成各种写法（Hey buddy / 嘿y buddy / heybody /
+# ハいバディ / ヘイバディ / Hey, bud …），这里先把字压成紧凑串再宽松匹配。
+# ---------------------------------------------------------------------------
+_WAKE_COMPACT = re.compile(
+    r"(?:hey|hei|hai|he|嘿|嗨|黑|ハイ|ヘイ|へい|ヘ|ハ)[yiｙいー]?"
+    r"[,，。.、!！]?"
+    r"(?:buddy|buddi|bodydy|bodyd|body|budd|baddy|baddi|bady|badi|bad|bud|バディ|バデ|バダ|バdy|ばで)"
+    r"|^(?:buddy|budd|bud|baddy|badi|bady|body|バディ|バデ)", re.I)
+_KEEP_CH = re.compile(r"[0-9a-zA-Z\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def _compact(text: str) -> tuple[str, list[int]]:
+    """去掉标点/空格，返回紧凑串和每个字符在原串中的下标。"""
+    out, idx = [], []
+    for i, ch in enumerate(text or ""):
+        if _KEEP_CH.match(ch):
+            out.append(ch)
+            idx.append(i)
+    return "".join(out), idx
+
+
+def find_wake(text: str) -> tuple[bool, str]:
+    """返回 (是否含唤醒词, 唤醒词后面的命令文本)。"""
+    t = (text or "").strip()
+    c, idx = _compact(t)
+    m = _WAKE_COMPACT.search(c)
+    if not m:
+        return False, ""
+    # 映射回原串：唤醒词结束位置 = 匹配到的最后一个字在原串的下标 + 1
+    end = idx[m.end() - 1] + 1
+    rest = t[end:].lstrip("，。,.、!！?？:： ")
+    return True, rest
+
+
+# ---------------------------------------------------------------------------
+# 一轮对话（文本入口）
+# ---------------------------------------------------------------------------
+class LiveEngine:
+    def __init__(self, cfg: dict | None = None):
+        self.cfg = cfg or load_config()
+        from voice_core import Voice
+        self.voice = Voice(rate=int(self.cfg["voice"].get("rate", 3)))
+        self.stats: list[dict] = []
+        self.quiet = False
+        self._busy_lock = threading.Lock()
+        # 预热：固定短语读进内存（真人感 wav）+ SAPI 热身（动态句 ~10ms）
+        try:
+            n = self.voice.preload()
+            self.voice.fast.synth(self.cfg["wake"]["ack_text"])
+            if os.environ.get("VP_DEBUG"):
+                print(f"[voice] preloaded {n} phrases", flush=True)
+        except Exception:
+            pass
+
+    def _metric(self, rec: dict) -> None:
+        self.stats.append(rec)
+        METRICS.parent.mkdir(exist_ok=True)
+        try:
+            with open(METRICS, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def say(self, text: str) -> float:
+        """说一句，返回合成耗时 ms（不阻塞）。"""
+        with self._busy_lock:
+            return self.voice.speak(text)
+
+    def stop_speaking(self) -> None:
+        try:
+            self.voice.stop()
+        except Exception:
+            pass
+
+    def _ops_done(self, r: dict, t_heard: float) -> None:
+        """后台多步操作做完：记一笔耗时。"""
+        try:
+            self._metric({"ts": time.strftime("%H:%M:%S"), "ops_done": r.get("kind"),
+                          "ok": r.get("ok"), "ops_ms": r.get("ms"),
+                          "t_total": round((time.time() - t_heard) * 1000)})
+        except Exception:
+            pass
+
+    def new_request(self) -> None:
+        """新的一句来了：取消上一轮还在跑的 LLM 请求/心跳线程。"""
+        old = getattr(self, "_cancel", None)
+        if old is not None:
+            old.set()
+        self._cancel = threading.Event()
+        self._req_id = getattr(self, "_req_id", 0) + 1
+        self._first_audio_t = None
+
+    def _say_metric(self, s: str) -> None:
+        if getattr(self, "_first_audio_t", None) is None:
+            self._first_audio_t = time.time()
+        if not self.quiet:
+            self.say(s)
+
+    def handle(self, text: str, t_heard: float | None = None) -> dict:
+        """处理一句用户话；返回本轮指标 dict。"""
+        t0 = time.time()
+        t_heard = t_heard or t0
+        rec = {"ts": time.strftime("%H:%M:%S"), "text": text}
+        wk = self.cfg["wake"]
+        self.new_request()
+        req_id = self._req_id
+
+        # 0) 静音/关闭（最高优先级：停播、清队、取消当前请求）
+        act = fastcore.match(text)
+        if act and act["kind"] in ("mute", "sleep", "cancel"):
+            self._cancel.set()
+            self.stop_speaking()
+            self.quiet = True
+            self.say(wk["silent_text"])
+            rec["path"] = act["kind"]
+            rec["t_ack"] = round((time.time() - t_heard) * 1000)
+            self._metric(rec)
+            return rec
+
+        # 1) 本地快路径：立刻回声 + 直达
+        if act:
+            self._say_metric(fastcore.ack_phrase(act))
+            rec["action"] = fastcore.run(act)
+            rec["path"] = "fast:" + act["kind"]
+            rec["t_ack"] = round((time.time() - t_heard) * 1000)
+            rec["t_first_audio"] = rec["t_ack"]
+            reply = fastcore.quick_reply(act)
+            if reply and reply != fastcore.ack_phrase(act) and not self.quiet:
+                self.say(reply)
+            rec["t_actionable"] = round((time.time() - t_heard) * 1000)
+            rec["t_action"] = round((time.time() - t0) * 1000)
+            self._metric(rec)
+            return rec
+
+        # 1.5) 多步操作（开 B 站→搜博主→最新视频→下载）：后台跑，立刻回应
+        try:
+            import voice_ops
+            pending = voice_ops.smart(text, say=self._say_metric,
+                                      done=lambda r: self._ops_done(r, t_heard))
+            if pending is not None:
+                rec["path"] = "ops:" + pending.get("kind", "?")
+                rec["t_ack"] = round((time.time() - t_heard) * 1000)
+                rec["t_first_audio"] = rec["t_ack"]
+                rec["t_actionable"] = rec["t_ack"]
+                self._ops_pending = time.time()
+                self._metric(rec)
+                return rec
+        except Exception as e:
+            rec["ops_error"] = str(e)[:120]
+
+        # 2) 大模型路径：先说「好的，收到」，边想边说
+        #    识别完立刻回声；模型超过 ~0.6s 还没出字就补「让我想一下」；
+        #    硬预算 budget_s（默认 2.0s）：到点强制收手，已出整句照播，没出就给兜底话术
+        self._say_metric(wk["ack_text"])
+        rec["t_ack"] = round((time.time() - t_heard) * 1000)
+        first_audio = {"t": rec["t_ack"], "played": 0}
+        ctx = {"first": first_audio, "req": req_id}
+        cancel = self._cancel
+        budget = float(self.cfg["llm"].get("budget_s", 2.0))
+        deadline = time.time() + budget
+
+        def on_sentence(s):
+            if ctx["req"] != getattr(self, "_req_id", 0) or cancel.is_set():
+                return
+            if first_audio["played"] == 0:
+                first_audio["t"] = round((time.time() - t_heard) * 1000)
+            first_audio["played"] += 1
+            self._say_metric(s)
+
+        def think_whisper():
+            time.sleep(float(wk.get("echo_delay_s", 0.15)) + 0.45)
+            if (first_audio["played"] == 0 and ctx["req"] == getattr(self, "_req_id", 0)
+                    and not cancel.is_set() and not self.quiet):
+                first_audio["t"] = round((time.time() - t_heard) * 1000)
+                self._say_metric(wk["think_text"])
+
+        threading.Thread(target=think_whisper, daemon=True).start()
+        # 「对冲」：主模型 + 备用模型同时发，谁先出字谁上（先出字者立刻取消另一个）
+        # 主线程不阻塞等模型：任一条先出字就返回；到预算还没字就给兜底话术
+        lock = threading.Lock()
+        win: dict = {"state": None}
+
+        def race_call(m: str, st: dict) -> None:
+            def cb(sent: str) -> None:
+                with lock:
+                    if win["state"] is not None and win["state"] is not st:
+                        return
+                    win["state"] = st
+                on_sentence(sent)
+
+            llm_stream(self.cfg, text, cb, deadline=deadline, cancel=st["cancel"],
+                       model=m, state=st, peers=states)
+
+        models = [self.cfg["llm"]["model"]]
+        fb = self.cfg["llm"].get("fallback_model")
+        if fb and fb != models[0] and self.cfg["llm"].get("race", True):
+            models.append(fb)
+        states: list = [{"cancel": threading.Event(), "first": False, "meta": None,
+                         "buf": ""} for _ in models]
+        for m, st in zip(models, states):
+            threading.Thread(target=race_call, args=(m, st), daemon=True,
+                             name="vp-llm-" + m).start()
+
+        winner = None
+        # 等「先说出一个整句」：只有整句进入播报才算赢（半句不算）
+        while True:
+            with lock:
+                winner = win["state"]
+            if winner is not None:
+                break
+            if any(st["meta"] is not None for st in states):
+                break
+            if cancel.is_set() or time.time() >= deadline:
+                break
+            time.sleep(0.01)
+        # 赢家一定是回调过的那个；如果只是某条流结束了（没出整句），交给下面兜底
+        rec["models_started"] = len(models)
+        if winner is None:
+            rec["path"] = "llm-empty"
+            rec["aborted"] = "budget" if time.time() >= deadline else "cancel"
+            if not self.quiet and not cancel.is_set() and ctx["req"] == getattr(self, "_req_id", 0):
+                self._say_metric(wk.get("budget_text", "这个我还没想好。"))
+            rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
+            rec["t_actionable"] = round((time.time() - t_heard) * 1000)
+            rec["t_action"] = round((time.time() - t0) * 1000)
+            self._metric(rec)
+            return rec
+
+        meta = winner["meta"] or {}
+        rec["model"] = meta.get("model") or next((m for m, st in zip(models, states) if st is winner), None)
+        rec["first_ms"] = meta.get("first_ms")
+        rec["path"] = "llm"
+        rec["sentences_played"] = first_audio["played"]
+        rec["reply"] = (winner.get("buf") or meta.get("full") or "")[:200]
+        rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
+        rec["t_actionable"] = round((time.time() - t_heard) * 1000)
+        rec["t_action"] = round((time.time() - t0) * 1000)
+        self._metric(rec)
+        return rec
+
+    # 兼容旧字段
+    @property
+    def speaker(self):
+        return self.voice
+
+
+# ---------------------------------------------------------------------------
+# 麦克风实时循环（VAD → ASR → 唤醒 → 处理）
+# ---------------------------------------------------------------------------
+class MicLoop:
+    def __init__(self, eng: LiveEngine, device: int | None = None, threshold: float | None = None):
+        self.eng = eng
+        self.dev = device
+        self.threshold = threshold if threshold is not None else float(eng.cfg["audio"]["threshold"])
+        self.SR = 16000
+        self.FRAME_MS = 30
+        self.FRAME = self.SR * self.FRAME_MS // 1000
+        self.sil_needed = int(float(eng.cfg["audio"]["silence_s"]) * 1000 / self.FRAME_MS)
+        self.min_speech = float(eng.cfg["audio"]["min_speech_s"])
+        self.gate_tail = float(eng.cfg["audio"]["gate_tail_s"])
+        self.awake_until = 0.0
+        self.gate_until = 0.0
+        self.awake = False
+        self._asr = None
+
+    # -- ASR 惰性加载（预热一次，之后每句 ~0.17s） ---------------------------
+    def asr(self, audio):
+        import numpy as np
+        if self._asr is None:
+            from voice_loop import get_recognizer
+            self._asr = get_recognizer()
+            # 预热：跑一遍静音，避免第一句卡顿
+            s = self._asr.create_stream()
+            s.accept_waveform(self.SR, np.zeros(self.SR // 2, dtype="float32"))
+            self._asr.decode_stream(s)
+        # 前后各垫 80ms 静音：VAD 切出来的头尾太干，模型会把「Hey」听成「ハい」
+        audio = np.concatenate([np.zeros(self.SR * 80 // 1000, dtype="float32"), audio,
+                                np.zeros(self.SR * 80 // 1000, dtype="float32")])
+        s = self._asr.create_stream()
+        s.accept_waveform(self.SR, audio)
+        self._asr.decode_stream(s)
+        return re.sub(r"<\|[^|]+\|>", "", (s.result.text or "")).strip()
+
+    def process_text(self, text: str, t_heard: float, during_play: bool = False) -> bool:
+        """处理一句识别文本；返回是否被当作命令处理了。"""
+        text = text.strip("。.，,!！?？ ")
+        if len(text) < 2:
+            return False
+        if during_play:
+            # 播放中只认「打断词」和「唤醒词」，别的话当背景噪声
+            if is_interrupt(text):
+                self.eng.quiet = True
+                self.eng.stop_speaking()          # 先停，后面再说“好的，我安静”
+                self.eng.quiet = False
+                self.eng.say(self.eng.cfg["wake"]["silent_text"])
+                self.eng.quiet = True
+                print(f"[interrupt] {text}", flush=True)
+                return True
+            woken, _ = find_wake(text)
+            self.during_play = False
+            return False
+        woken, rest = find_wake(text)
+        now = time.time()
+        if woken:
+            self.awake = True
+            self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
+            print(f"[wake] {text}", flush=True)
+            self.eng.say(self.eng.cfg["wake"]["wake_reply"])
+            if rest and len(rest) >= 2:
+                self.eng.handle(rest, t_heard=t_heard)
+            return True
+        if self.eng.quiet:
+            print(f"[ignored·静默] {text}", flush=True)
+            return False
+        if self.awake and now < self.awake_until:
+            self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
+            print(f"[heard] {text}", flush=True)
+            self.eng.handle(text, t_heard=t_heard)
+            return True
+        print(f"[ignored·未唤醒] {text}", flush=True)
+        return False
+
+    def feed(self, frames: list, t_base: float | None = None) -> list[str]:
+        """离线喂一批 16k float32 30ms 帧（自测用）。返回处理过的文本列表。"""
+        import numpy as np
+        out = []
+        buf: list = []
+        pre: list = []           # 语音起点前的几帧（补回 VAD 切掉的辅音开头）
+        active = False
+        sil = 0
+        speech = 0
+        for i, x in enumerate(frames):
+            level = float(np.sqrt(np.mean(np.square(x))) + 1e-9)
+            if not active:
+                pre.append(x)
+                if len(pre) > 8:
+                    pre.pop(0)
+                if level > self.threshold:
+                    speech += 1
+                    buf.append(x)
+                    if speech >= 3:
+                        active = True
+                        sil = 0
+                        buf = pre[:-3] + buf   # 带上起点前 ~90ms
+                else:
+                    speech = 0
+                    buf.clear()
+            else:
+                buf.append(x)
+                if level < self.threshold:
+                    sil += 1
+                else:
+                    sil = 0
+                if sil >= self.sil_needed:
+                    active = False
+                    speech = 0
+                    audio = np.concatenate(buf)
+                    buf = []
+                    pre = []
+                    sil = 0
+                    if len(audio) / self.SR >= self.min_speech:
+                        text = self.asr(audio)
+                        if self.process_text(text, time.time()):
+                            out.append(text)
+                            time.sleep(0.5)
+        return out
+
+    def run(self) -> None:
+        import numpy as np
+        import sounddevice as sd
+        buf: list = []
+        active = False
+        sil = 0
+        speech = 0
+        print(f"[live] 监听中（阈值 {self.threshold}，先喊 Hey Buddy）…", flush=True)
+        self.eng.say("语音助手准备好了，喊我 Hey Buddy。")
+        self.during_play = False
+
+        def callback(indata, _frames, _time, _status):
+            nonlocal active, sil, speech, buf
+            now = time.time()
+            x = indata[:, 0].astype(np.float32).copy()
+            level = float(np.sqrt(np.mean(np.square(x))) + 1e-9)
+            playing = self.eng.voice.busy()
+            if playing:
+                self.during_play = True
+                self.gate_until = now + self.gate_tail
+                # 播放中：仍然收帧，但门槛更高、片段更短，只用来抓「打断词/唤醒词」
+                thr = float(self.eng.cfg["audio"].get("interrupt_threshold", 0.02))
+                if level > thr:
+                    speech += 1
+                    buf.append(x)
+                    if speech >= 3:
+                        active = True
+                        sil = 0
+                    if len(buf) > int(float(self.eng.cfg["audio"].get("interrupt_max_s", 1.6)) * 1000 / self.FRAME_MS):
+                        buf = buf[-int(1.0 * 1000 / self.FRAME_MS):]
+                else:
+                    if active:
+                        sil += 1
+                        buf.append(x)
+                        if sil >= 5:      # 播放中 150ms 静音就切，动作要快
+                            active = False; speech = 0; sil = 0
+                            audio = np.concatenate(buf); buf = []
+                            if len(audio) / self.SR >= 0.12:
+                                text = self.asr(audio)
+                                if self.process_text(text, time.time() - 0.17, during_play=True):
+                                    self.during_play = False
+                    else:
+                        speech = 0
+                        buf.clear()
+                return
+            # 刚播完：冷却一下，避免把尾音当用户说话
+            if now < self.gate_until:
+                if active:
+                    active = False; buf = []; speech = 0; sil = 0
+                return
+            self.during_play = False
+            if not active:
+                if level > self.threshold:
+                    speech += 1
+                    buf.append(x)
+                    if speech >= 3:
+                        active = True
+                        sil = 0
+                else:
+                    speech = 0
+                    if buf:
+                        buf.clear()
+            else:
+                buf.append(x)
+                if level < self.threshold:
+                    sil += 1
+                else:
+                    sil = 0
+                if sil >= self.sil_needed:
+                    active = False
+                    speech = 0
+                    audio = np.concatenate(buf)
+                    buf = []
+                    sil = 0
+                    if len(audio) / self.SR >= self.min_speech:
+                        text = self.asr(audio)
+                        t_heard = time.time()
+                        if self.process_text(text, t_heard - 0.17):
+                            self.gate_until = time.time() + self.gate_tail
+
+        with sd.InputStream(samplerate=self.SR, channels=1, dtype="float32",
+                            blocksize=self.FRAME, device=self.dev, callback=callback):
+            try:
+                while True:
+                    time.sleep(0.2)
+            except KeyboardInterrupt:
+                print("\n[live] 停止")
+
+
+# 播放中的「打断词」：只认这些短词，别的不处理（避免把喇叭回声当命令）
+_INTERRUPT_WORDS = ("安静", "静默", "别说了", "闭嘴", "不需要", "不用了", "不用", "取消", "停止", "停下", "停", "算了")
+
+
+def is_interrupt(text: str) -> bool:
+    t = re.sub(r"[\s，。,.!！?？、]", "", (text or "").lower())
+    if not t or len(t) > 6:
+        return False
+    return any(w in t for w in _INTERRUPT_WORDS)
+
+
+def bench() -> None:
+    eng = LiveEngine()
+    cases = ["打开记事本", "打开哔哩哔哩", "搜索人工智能", "帮我写一段自我介绍",
+             "今天天气怎么样", "把音量调到50", "锁屏"]
+    print("== 文本基准（每句处理耗时）==")
+    for c in cases:
+        r = eng.handle(c)
+        print(f"{c:20s} path={str(r.get('path')):10s} t_ack={r.get('t_ack')}ms t_first_audio={r.get('t_first_audio')}ms t_actionable={r.get('t_actionable')}ms")
+    import statistics
+    for key in ("t_ack", "t_first_audio", "t_actionable", "t_action"):
+        vals = [r.get(key) for r in eng.stats if r.get(key) is not None]
+        if vals:
+            vals.sort()
+            p50 = statistics.median(vals)
+            p95 = vals[int(len(vals) * 0.95) - 1] if len(vals) > 1 else vals[0]
+            print(f"{key}: n={len(vals)} p50={p50:.0f}ms p95={p95:.0f}ms max={max(vals):.0f}ms")
+    eng.stop_speaking()
+
+
+def simulate(eng: LiveEngine, wavs: list[str]) -> None:
+    """把 wav 当麦克风输入跑 VAD+ASR+唤醒+处理（自测）。"""
+    import wave
+    import numpy as np
+    loop = MicLoop(eng)
+    for w in wavs:
+        with wave.open(w, "rb") as f:
+            rate = f.getframerate()
+            n = f.getnchannels()
+            raw = f.readframes(f.getnframes())
+        x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if n > 1:
+            x = x.reshape(-1, n).mean(axis=1)
+        if rate != loop.SR:
+            n2 = int(len(x) * loop.SR / rate)
+            x = np.interp(np.linspace(0, len(x) - 1, n2), np.arange(len(x)), x).astype("float32")
+        frames = [x[i:i + loop.FRAME] for i in range(0, len(x), loop.FRAME)]
+        print(f"--- {Path(w).name} ({len(x) / loop.SR:.2f}s) ---", flush=True)
+        treated = loop.feed(frames)
+        if treated:
+            time.sleep(0.3)
+        # 等播完，模拟门控
+        while eng.voice.busy():
+            time.sleep(0.05)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true", help="麦克风实时对话")
+    ap.add_argument("--device", type=int, default=None, help="麦克风编号")
+    ap.add_argument("--threshold", type=float, default=None)
+    ap.add_argument("--once", metavar="TEXT", help="处理一句文本")
+    ap.add_argument("--bench", action="store_true", help="内置基准")
+    ap.add_argument("--simulate", nargs="+", metavar="WAV", help="用音频文件当输入自测")
+    args = ap.parse_args()
+    if args.bench:
+        bench(); return
+    eng = LiveEngine()
+    if args.simulate:
+        simulate(eng, args.simulate); return
+    if args.once:
+        r = eng.handle(args.once)
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+        while eng.voice.busy():
+            time.sleep(0.05)
+        time.sleep(0.2)
+        return
+    if args.live:
+        MicLoop(eng, device=args.device, threshold=args.threshold).run()
+        return
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

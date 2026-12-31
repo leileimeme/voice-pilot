@@ -1,0 +1,10 @@
+# VoicePilot runtime deps (Windows, Python 3.10+)
+comtypes
+sounddevice
+numpy
+soundfile
+sherpa-onnx
+requests
+pycaw
+yt-dlp          # optional: higher quality bilibili downloads (needs ffmpeg)
+edge-tts        # optional: only for tts_prerender.py (offline phrase cache)
