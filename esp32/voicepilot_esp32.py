@@ -2,7 +2,7 @@
 # Pure ASCII source only: MicroPython ESP8266 cannot import files with non-ASCII.
 #
 # Pins (NodeMCU):
-#   FLASH key = GPIO0  (active low)  -> sends "stop" (emergency stop)
+#   FLASH key = GPIO0  (active low)  -> toggles: "stop" when active, "wake" when muted
 #   wake key  = GPIO14 (active low, external pull-up, optional) -> sends "wake"
 #   LED       = GPIO2  (active low, onboard)
 #
@@ -65,6 +65,15 @@ def write(b):
     except Exception:
         pass
 
+def flash_state():
+    """One short blink of the onboard LED (ack for a key press)."""
+    try:
+        led.value(0)
+        time.sleep_ms(30)
+        led.value(1)
+    except Exception:
+        pass
+
 def handle_line(line):
     global state
     line = line.strip()
@@ -114,7 +123,12 @@ def poll_keys():
         if not stop_down and time.ticks_diff(t, stop_at) > DEBOUNCE_MS:
             stop_down = True
             stop_at = t
-            write(b"stop\n")
+            if state == "mute":
+                # Same key toggles: muted -> wake up again
+                write(b"wake\n")
+            else:
+                write(b"stop\n")
+            flash_state()
     else:
         stop_down = False
     if key_wake.value() == 0:
@@ -122,6 +136,7 @@ def poll_keys():
             wake_down = True
             wake_at = t
             write(b"wake\n")
+            flash_state()
     else:
         wake_down = False
 

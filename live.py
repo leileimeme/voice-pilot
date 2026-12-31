@@ -341,9 +341,9 @@ class LiveEngine:
         print("[hw] 急停：已停播并静默", flush=True)
 
     def on_hw_wake(self) -> None:
-        """物理唤醒键：标记一下，由 MicLoop 的 run() 主线程置 awake（线程安全）。"""
+        """物理唤醒键（FLASH 键在静音时再按一下 = 启动）：标记，由 MicLoop 主线程置 awake。"""
         self._hw_wake = True
-        print("[hw] 唤醒键", flush=True)
+        print("[hw] 唤醒键 → 启动监听", flush=True)
 
     def take_hw_wake(self) -> bool:
         if not self._hw_wake:
@@ -937,10 +937,16 @@ class MicLoop:
             try:
                 while True:
                     if self.eng.take_hw_wake():
+                        was_muted = bool(self.eng.quiet) or self.eng._state == "mute"
                         self.awake = True
                         self.awake_until = time.time() + float(self.eng.cfg["wake"]["followup_s"])
                         self.eng.quiet = False
                         self.eng.set_state("listen")
+                        if was_muted:
+                            try:
+                                self.eng.say(self.eng.cfg["wake"]["wake_reply"])
+                            except Exception:
+                                pass
                         print("[hw] 唤醒键：进入监听窗口", flush=True)
                     time.sleep(0.1)
             except KeyboardInterrupt:
