@@ -209,8 +209,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
                         state["first"] = True
                         state["spoken"] = True
                         on_sentence(sent)
-        # 尾巴（没标点的剩余）：没被用户取消就播；
-        # 预算到点时也播（宁可说半句，也别一声不吭），除非已经全空
+        # 尾巴（没标点的剩余）：只在模型自然结束时才播（>=3 字），预算截断不播残句
         if buf.strip() and not (cancel is not None and cancel.is_set()):
             if meta["aborted"] is None and len(buf.strip()) >= 3:
                 state["_tail_done"] = True
@@ -227,7 +226,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
             conn.close()
         except Exception:
             pass
-        # 兜底：如果预算到点时已收到一些字但还没攒成句（没标点），把已有内容作为尾句播出去
+        # 兜底：异常/自然结束时还有剩余（没标点）且 >=3 字，作为尾句播出去
         tail = buf.strip()
         if tail and len(tail) >= 3 and not (cancel is not None and cancel.is_set()):
             if meta["aborted"] is None and not state.get("_tail_done"):

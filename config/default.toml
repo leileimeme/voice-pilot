@@ -13,9 +13,9 @@ base_url = "https://xn--ai-xg4e312c.com/v1"
 # api_key 留空 = 自动从 ~/.workbuddy/models.json 取
 api_key = ""
 timeout_s = 15
-# 硬预算（秒）：到点必须开口；已出整句照播，没出就给兜底话术
+# 硬预算（秒）：到点必须开口；已出整句照播，没出整句就给兜底话术（不播半句）
 budget_s = 1.95
-# 多久没出字就补一句「让我想一下，请稍等」（秒）
+# 多久没出字就补一句「让我想一下，请稍等」（秒）；模型没出字时是真的「在思考」
 think_after_s = 0.7
 reasoning_effort = "none"
 max_tokens = 60

@@ -29,3 +29,4 @@ asr/tts_samples/
 *.mp3
 *.wav
 !tts_cache/natural/*.wav
+tts_cache/voices_demo/
