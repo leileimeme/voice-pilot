@@ -61,8 +61,8 @@ python mcp/server.py          # 启动 MCP 服务（stdio）
 
 - [x] v0.1 MCP 服务：截图、鼠标、键盘、窗口、UIA 找元素
 - [x] v0.1 Skill 说明书
-- [ ] v0.2 本地离线语音（SenseVoiceSmall）实时转写
-- [ ] v0.3 语音→操作的闭环脚本
+- [x] v0.2 本地离线语音（SenseVoiceSmall + sherpa-onnx）实时转写
+- [ ] v0.3 语音→操作的闭环脚本（实时监听 → Agent 读 transcripts.jsonl → 动手）
 - [ ] v0.4 端到端演示录像与发布
 
 ## License
