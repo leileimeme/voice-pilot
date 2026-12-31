@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -70,16 +71,43 @@ def load(strict: bool = True) -> dict:
             cfg = _deep_merge(cfg, json.loads(LEGACY_JSON.read_text(encoding="utf-8")))
         except Exception:
             pass
-    # 取 WorkBuddy 已配好的模型 Key/地址
+    # 取 WorkBuddy 已配好的模型 Key/地址。
+    # 注意：新版 WorkBuddy 的 models.json 里 apiKey 可能是 {"$wbEncrypted":1,...} 密文对象，
+    # 不能直接拿去请求；密文时去 models.json.bak.*（旧版明文备份）或环境变量里找可用 key。
     try:
         mp = Path.home() / ".workbuddy" / "models.json"
         m = json.loads(mp.read_text(encoding="utf-8"))["models"][0]
-        if not cfg.get("llm", {}).get("api_key"):
-            cfg.setdefault("llm", {})["api_key"] = m.get("apiKey", "")
-        if "xn--ai-xg4e312c" not in cfg.get("llm", {}).get("base_url", "") and m.get("url"):
-            cfg["llm"]["base_url"] = m["url"].rsplit("/chat", 1)[0]
+        ai = m.get("apiKey")
+        if isinstance(ai, str) and ai.strip():
+            key = ai.strip()
+        else:
+            key = ""
+            if not cfg.get("llm", {}).get("api_key"):
+                bak = sorted(mp.parent.glob("models.json.bak.*"))
+                for bp in reversed(bak):
+                    try:
+                        bm = json.loads(bp.read_text(encoding="utf-8"))["models"][0]
+                        bk = bm.get("apiKey")
+                        if isinstance(bk, str) and bk.strip():
+                            key = bk.strip()
+                            break
+                    except Exception:
+                        continue
+                if not key:
+                    for envk in ("VP_LLM_API_KEY", "OPENAI_API_KEY"):
+                        if os.environ.get(envk):
+                            key = os.environ[envk].strip()
+                            break
+        if not cfg.get("llm", {}).get("api_key") and key:
+            cfg.setdefault("llm", {})["api_key"] = key
+        if "xn--ai-xg4e312c" not in str(cfg.get("llm", {}).get("base_url", "")) and m.get("url"):
+            cfg["llm"]["base_url"] = str(m["url"]).rsplit("/chat", 1)[0]
     except Exception:
         pass
+    # key 必须是字符串，否则请求时拼 Authorization 会炸；留空就明确报错
+    lc = cfg.setdefault("llm", {})
+    if not isinstance(lc.get("api_key"), str):
+        lc["api_key"] = ""
     op = cfg.setdefault("ops", {})
     if not op.get("download_dir"):
         op["download_dir"] = str(Path.home() / "Downloads" / "VoicePilot")

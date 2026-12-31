@@ -10,9 +10,11 @@
 # budget_s = 1.95             # 硬预算（秒）
 
 [voice]
-# 预渲染固定短语用的音色（改完跑 python tts_prerender.py --force）
+# 统一音色（固定短语预渲染 + 动态句实时合成都用它）
 fixed_voice = "zh-CN-XiaoxiaoNeural"
 fixed_rate = "+22%"
+# 动态句引擎：edge=晓晓实时合成（默认，需联网）；sapi=本地离线兜底（音色会变粗）
+# dynamic_engine = "edge"
 
 [audio]
 # 麦克风灵敏度和静音判定，噪音大的环境调大 threshold

@@ -25,9 +25,9 @@ retry_connect = 1
 
 [voice]
 rate = 3
-# 动态句合成引擎：sapi（默认，10ms）或 kokoro（真人感更强但 0.5-1.3s）
-# 建议保持 sapi，真人感靠固定短语预渲染 + 音色配置
-dynamic_engine = "sapi"
+# 动态句合成引擎：edge（默认，晓晓神经语音，首字 ~0.2-0.35s，需联网）或 sapi（本地兜底）
+# 固定短语（24 条）始终是晓晓预渲染 wav；dynamic_engine=edge 时所有播报都是同一个晓晓声音
+dynamic_engine = "edge"
 # 预渲染固定短语的 TTS 音色（改这里后跑 python tts_prerender.py --force）
 fixed_voice = "zh-CN-XiaoxiaoNeural"
 fixed_rate = "+22%"

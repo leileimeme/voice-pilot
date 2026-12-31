@@ -25,11 +25,11 @@ python live.py --live         # 接麦克风实时对话（先喊 Hey Buddy）
 
 | 包 | 用途 | 缺了会怎样 |
 |---|---|---|
-| comtypes / pycaw | SAPI 合成 / 系统音量 | 不能说话/调音量 |
+| comtypes / pycaw | SAPI 兜底合成 / 系统音量 | 断网时不能兜底说话/调音量 |
 | sounddevice / soundfile / numpy | 麦克风、wav | 不能实时听 |
 | sherpa-onnx | 本地 ASR（SenseVoiceSmall） | 不能识别；模型在 `asr/` 下（首次用需下载） |
 | requests | B 站 API | B 站链路不可用 |
-| yt-dlp / edge-tts | 下载 / 预渲染短语 | 退回直链下载 / 固定短语退回 SAPI |
+| yt-dlp / edge-tts | 下载 / 晓晓合成与预渲染 | 退回直链下载 / 玩家退回 SAPI 兜底（音色变粗） |
 | pyserial / esptool | ESP8266 硬件桥 / 烧固件 | 跳过硬件，语音不受影响 |
 
 ## 2. 拉代码 + 装依赖

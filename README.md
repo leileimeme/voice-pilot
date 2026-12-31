@@ -7,7 +7,7 @@
 一套跑在 Windows 上的「语音 ↔ 实时操控」组件：
 
 - **耳朵**：本地离线语音识别（sherpa-onnx SenseVoiceSmall，不联网、不花钱）
-- **嘴**：固定短语播预渲染的真人感 wav（0ms 起播），动态句子走 Windows SAPI（~10ms）
+- **嘴**：全部是同一个声音——晓晓（Edge 神经语音）。固定短语预渲染 wav（0ms 起播），动态句子走常驻 websocket 实时合成（首字 ~0.2-0.35s，和上一句播放并行），断网才退回 SAPI 兜底
 - **脑子**：常用指令走本地快路径（毫秒级）；需要大模型时流式回复、按句播报，硬预算 1.95 秒
 - **手**：开应用 / 开网页 / 搜索 / 调音量 / 锁屏，以及 B 站「搜博主 → 打开最新视频 → 下载」
 - **可选硬件**：ESP8266 开发板（CH340 串口）做物理急停键、状态灯、唤醒键
@@ -24,8 +24,8 @@
 | `vp_config.py` | 读配置 + 启动校验 + 从 `~/.workbuddy/models.json` 自动取 key |
 | `fastcore.py` | 本地快路径（<10ms）：开应用 / 开网页 / 搜索 / 音量 / 锁屏 |
 | `voice_ops.py` | 多步操作：B 站搜博主 → 最新视频 → 下载（风险分级 + 二次确认 + 安全下载） |
-| `voice_core.py` / `tts_fast.py` / `audio_out.py` | 喇叭：预渲染 wav + SAPI 内存合成 + winmm 低延迟播放（可打断） |
-| `tts_prerender.py` | 用 edge-tts 离线把 24 条固定短语渲染成 wav（音色/语速从配置读） |
+| `voice_core.py` / `tts_edge.py` / `tts_fast.py` / `audio_out.py` | 喇叭：预渲染 wav + 晓晓实时合成（常驻连接、缓存）+ SAPI 兜底 + winmm 低延迟播放（可打断） |
+| `tts_prerender.py` | 用 edge-tts 离线把 24 条固定短语渲染成晓晓 wav（音色/语速从配置读） |
 | `vp_esp32.py` / `esp32/` | 硬件桥（COM9，115200）+ ESP8266 MicroPython 固件 + 上传器 |
 | `asr/voice_loop.py` | 本地 ASR（SenseVoiceSmall int8） |
 | `mcp/` | Windows 电脑操控 MCP 服务（截图 / 鼠标 / 键盘 / 窗口 / UIA 找元素 / speak） |
@@ -127,7 +127,7 @@ python live.py --replay  wav1 wav2              # 实时节奏注入（验证播
 - [x] ESP8266 硬件桥：急停键 / 状态灯 / 唤醒键（协议闭环已验证）
 - [x] 自动化测试：流式状态机、下载安全、独立 LLM 基准
 - [ ] 真实麦克风长时间现场测试（留给用户验收）
-- [ ] 真人感音色挑选与默认值定稿（见 docs/VOICE.md）
+- [x] 真人感音色定稿：`zh-CN-XiaoxiaoNeural` + `+22%`；固定短语与动态回复统一晓晓（见 docs/VOICE.md）
 - [ ] 仓库结构拆分 `voicepilot/`（接口冻结后再迁）
 
 ## 更多文档
