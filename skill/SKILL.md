@@ -87,3 +87,26 @@ description: 用一句话让 Windows 电脑自己动手。通过 VoicePilot MCP 
 - `speak` 默认立即返回（队列播报），**不要**加 `wait=true`，除非你是最后一句并且马上要结束回合
 - 一轮任务最多 4 句，每句 ≤ 20 字，别念步骤流水账
 - 播报和工具调用可以连着来：先 `speak` 再 `screenshot`
+
+---
+
+## 实时语音（live.py）
+
+用户说「打开语音助手 / 实时语音 / Hey Buddy」时，指的就是这套：
+
+| 要做的事 | 怎么做 |
+|---|---|
+| 启动实时语音 | `python live.py --live`（或双击 `start-voice.bat`） |
+| 只测一句文本 | `python live.py --once "打开记事本"` |
+| 基准 | `python live.py --bench` |
+| 离线回放自测 | `python live.py --simulate asr/test/sim/*.wav` |
+| 实时节奏注入（验打断） | `python live.py --replay wav1 wav2` |
+| 硬件桥自测 | `python vp_esp32.py` |
+
+要点：
+
+- 唤醒词「Hey Buddy」（宽松匹配各种误听写法）；静默词「安静 / 别说了 / 不需要」；唤醒后 25 秒内免唤醒。
+- 常用指令走本地快路径（开应用/开网页/搜索/音量/锁屏），大模型只处理聊天问答。
+- 下载类（中风险）会先问一句，用户说「确认」才下；也支持同一句「…，确认」。
+- 配置在 `config/default.toml`，本机覆盖写 `config/local.toml`；`python vp_config.py` 查看生效值。
+- 硬件（可选）：ESP8266 → 急停键 FLASH、状态灯、唤醒键；见 `esp32/README.md`。

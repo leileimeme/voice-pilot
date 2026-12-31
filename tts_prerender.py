@@ -23,8 +23,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 NAT_DIR = ROOT / "tts_cache" / "natural"
-VOICE = "zh-CN-XiaoxiaoNeural"
-RATE = "+22%"
+def _cfg_voice() -> tuple[str, str]:
+    """音色/语速从 config/default.toml [voice] 读，可在 local.toml 覆盖。"""
+    try:
+        import vp_config
+        v = (vp_config.load(strict=False).get("voice") or {})
+        return (str(v.get("fixed_voice") or "zh-CN-XiaoxiaoNeural"),
+                str(v.get("fixed_rate") or "+22%"))
+    except Exception:
+        return "zh-CN-XiaoxiaoNeural", "+22%"
+
+
+VOICE, RATE = _cfg_voice()
 
 # 所有会「张口就说」的固定短语（来自 config / fastcore / voice_ops）
 PHRASES = [

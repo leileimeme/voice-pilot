@@ -1,93 +1,144 @@
 # VoicePilot
 
-说一句话，让 Windows 电脑自己动手。
+说一句话，让 Windows 电脑自己动手 —— 并且边做边说。
 
 仓库：https://github.com/leileimeme/voice-pilot
 
-把「语音 → 看屏幕 → 操作鼠标键盘」做成一套可安装、可修改、可分享的开源组件：
-一个 Windows 上的电脑操控服务（MCP 服务）+ 一个给 Agent 用的技能包（Skill）。
+一套跑在 Windows 上的「语音 ↔ 实时操控」组件：
 
-> 目标不是替代你，而是让你动嘴、电脑动手：打开软件、点按钮、填表、打字、滚动、截屏指路。
+- **耳朵**：本地离线语音识别（sherpa-onnx SenseVoiceSmall，不联网、不花钱）
+- **嘴**：固定短语播预渲染的真人感 wav（0ms 起播），动态句子走 Windows SAPI（~10ms）
+- **脑子**：常用指令走本地快路径（毫秒级）；需要大模型时流式回复、按句播报，硬预算 1.95 秒
+- **手**：开应用 / 开网页 / 搜索 / 调音量 / 锁屏，以及 B 站「搜博主 → 打开最新视频 → 下载」
+- **可选硬件**：ESP8266 开发板（CH340 串口）做物理急停键、状态灯、唤醒键
+- **给 Agent 用**：`mcp/` 的 Windows 操控 MCP 服务 + `skill/` 技能说明
+
+> 目标：喊一声「Hey Buddy」，说一句人话，电脑 2 秒内有回应、有动作。
 
 ## 组成
 
-| 目录 | 是什么 | 给谁用 |
-|---|---|---|
-| `mcp/` | Windows 电脑操控 MCP 服务（Python，单文件） | 任意支持 MCP 的 Agent：WorkBuddy、Claude Code、Cursor 等 |
-| `skill/` | Skill 说明书（SKILL.md） | WorkBuddy / Codex 等能读技能的 Agent |
-| `asr/` | 本地离线语音识别（SenseVoiceSmall） | 想张嘴控电脑的人 |
-| `tts.py` / `voice_assistant.py` / `start-voice.bat` | 喇叭播报 + 语音助手启动器 | 想「边做边说」的人 |
-| `docs/` | 安装、接入、安全说明 | 人 |
+| 目录 / 文件 | 是什么 |
+|---|---|
+| `live.py` | 实时语音主循环：麦克风 VAD → ASR → 唤醒 → 路由（快路径 / 多步操作 / 大模型） |
+| `config/default.toml` | 全部可调参数（模型、音色、唤醒词、音量阈值、下载安全、硬件端口…）；`config/local.toml` 覆盖 |
+| `vp_config.py` | 读配置 + 启动校验 + 从 `~/.workbuddy/models.json` 自动取 key |
+| `fastcore.py` | 本地快路径（<10ms）：开应用 / 开网页 / 搜索 / 音量 / 锁屏 |
+| `voice_ops.py` | 多步操作：B 站搜博主 → 最新视频 → 下载（风险分级 + 二次确认 + 安全下载） |
+| `voice_core.py` / `tts_fast.py` / `audio_out.py` | 喇叭：预渲染 wav + SAPI 内存合成 + winmm 低延迟播放（可打断） |
+| `tts_prerender.py` | 用 edge-tts 离线把 24 条固定短语渲染成 wav（音色/语速从配置读） |
+| `vp_esp32.py` / `esp32/` | 硬件桥（COM9，115200）+ ESP8266 MicroPython 固件 + 上传器 |
+| `asr/voice_loop.py` | 本地 ASR（SenseVoiceSmall int8） |
+| `mcp/` | Windows 电脑操控 MCP 服务（截图 / 鼠标 / 键盘 / 窗口 / UIA 找元素 / speak） |
+| `skill/` | 给 Agent 看的技能说明（SKILL.md） |
+| `tests/` | 自动化测试：流式切句状态机、下载安全边界、LLM 延迟基准 |
+| `docs/` | 安装、启动、安全、音色、评审记录 |
 
-## 快速开始
+## 快速开始（Windows）
 
 ```bash
-git clone https://github.com/leileimeme/voice-pilot.git && cd voice-pilot
-pip install -r mcp/requirements.txt
-python mcp/server.py          # 启动 MCP 服务（stdio）
+git clone https://github.com/leileimeme/voice-pilot.git
+cd voice-pilot
+pip install -r requirements.txt
+
+# 1) 配模型（可选）：在 config/local.toml 里覆盖 [llm] 的 model / base_url / api_key
+#    不配 api_key 时会尝试从 ~/.workbuddy/models.json 里找
+
+# 2) 先跑不依赖麦克风的基准
+python live.py --bench
+
+# 3) 接麦克风实时对话（先喊 Hey Buddy）
+python live.py --live
+# 或双击 start-voice.bat
 ```
 
-把下面这段加入你的 MCP 客户端配置（WorkBuddy：设置 → MCP；Claude Code：`~/.claude/mcp.json`）：
+只试一句文本：
 
-```json
-{
-  "mcpServers": {
-    "voice-pilot": {
-      "command": "python",
-      "args": ["C:/path/to/voice-pilot/mcp/server.py"]
-    }
-  }
-}
+```bash
+python live.py --once "打开记事本"
+python live.py --once "下载何同学的最新视频"        # 会先问一句，说「确认」才下
+python live.py --once "下载何同学的最新视频，确认"  # 同句确认，直接下
 ```
-
-更详细的步骤见 [docs/INSTALL.md](docs/INSTALL.md)，安全边界见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ## 能做什么
 
-| 能力 | 说明 |
-|---|---|
-| 看屏幕 | 全屏 / 区域截图，返回屏幕尺寸与光标位置 |
-| 找元素 | 通过 Windows UI Automation 读控件树，拿到按钮/输入框的名字与坐标，不用猜像素 |
-| 动鼠标 | 平滑移动（带缓动曲线，像人）、点击、双击、右键、拖拽、滚动 |
-| 敲键盘 | 输入中文/英文（剪贴板粘贴，保留原剪贴板）、单键、组合键 |
-| 管窗口 | 列出窗口、激活窗口、最大化/最小化 |
-| 会说话 | `speak` 工具：离线中文 TTS，收到/进行中/完成都能念出来 |
-| 安全 | 鼠标甩到屏幕左上角急停；支持禁止高危动作；每个动作有超时和审计日志 |
+| 你说 | 它做什么 | 典型耗时 |
+|---|---|---|
+| 「Hey Buddy」+「打开记事本」 | 打开记事本 | 回话 <10ms，动作 ~10ms |
+| 「打开哔哩哔哩」 | 浏览器打开 B 站 | 回话 <10ms，网页后台弹出 |
+| 「搜索人工智能」 | 百度 / B 站搜 | ~0–80ms |
+| 「把音量调到 50」「静音」「锁屏」 | 系统设置 | 0–80ms |
+| 「打开何同学的最新视频」 | 查 B 站接口 → 浏览器打开 | 1–2s |
+| 「下载何同学的最新视频」 | 先问「说确认我就下」→ 下载到 `~/Downloads/VoicePilot` | 确认后 2–4s |
+| 「今天天气怎么样」 | 大模型流式回复（先「好的，收到」→ 0.7s 没字补「让我想一下」） | 首句 0.55–1.6s |
+| 「安静 / 别说了 / 不需要」 | 立刻停播并静默（再说 Hey Buddy 恢复） | <10ms |
 
-## 设计原则
+## 延迟设计（为什么能 <2 秒）
 
-- **确定性优先**：能用 UIA 读控件就不截图，能用命令行就不点界面；截图只在必要时用。
-- **能听会说**：本地识别（SenseVoice）+ 本地播报（Windows SAPI 中文），全程离线、不花钱；说一句→做→说结果，像一个干活的助手。
-- **Windows 原生**：只用 Win32 / UI Automation / 标准库，不依赖重量级框架。
-- **最小实现**：单文件服务，改一处就能跑；不引入无人维护的依赖。
-- **安全不让步**：急停、超时、审计、危险操作确认，一个不少。
+1. **快路径优先**：常见指令不进大模型，本地毫秒级完成。
+2. **立即回声**：识别完立刻播预渲染 wav「好的，收到」（0ms 合成、0ms 起播）。
+3. **思考前缀**：0.7s 还没出字 → 「让我想一下，请稍等」。
+4. **按句流式播报**：只在标点处切句（不播半句），第一句到了就播。
+5. **条件竞速**：主模型（glm-5.3-flash）先发，350ms 没首字才拉备用（deepseek-v4.1-flash）；主模型近期不稳时同时发。
+6. **硬预算 1.95s**：到点还没整句 → 播完整兜底句「这个问题我暂时没想好。」，绝不播半句。
+7. **实测**（2026-01-01 凌晨，服务端抖动时段）：t_ack（回声）0–26ms；t_first_audio（第一句出声）p95 566ms；t_actionable（完整第一句）p95 1313ms、max 1574ms。模型 TTFT 独立基准见 `tests/bench_llm.py`。
+
+## 安全边界
+
+- 下载固定到 `ops.download_dir`（默认 `~/Downloads/VoicePilot`），语音 / 模型改不了路径
+- 下载属中风险：先问一句，严格确认词（确认/下载吧/嗯嗯…），12 秒内有效；也支持同一句里带确认（「下载何同学的最新视频，确认」）
+- 文件名清洗、不覆盖、限制扩展名与大小、校验 BV 号、校验返回类型、失败/取消清理半成品
+- 急停：说「停下 / 取消」、或按板子 FLASH 键 → 立刻停播、静默、取消下载
+- 详见 [docs/SECURITY.md](docs/SECURITY.md)
+
+## 硬件（可选）：ESP8266 开发板
+
+板子是 ESP8266EX（NodeMCU 风格，CH340 USB 串口），刷 MicroPython 固件后当物理外设：
+
+| 功能 | 引脚 | 效果 |
+|---|---|---|
+| 急停键 | FLASH 键（GPIO0，低有效） | 停播 + 静默 + 取消下载 |
+| 唤醒键（可选外接） | GPIO14（低有效，外接按钮） | 进入监听窗口（免喊 Hey Buddy） |
+| 状态灯 | 板载 LED（GPIO2，低电平亮） | 待机慢闪 / 监听常亮 / 思考慢闪 / 执行快闪 / 静音灭 / 出错闪 |
+
+接线、烧固件、恢复 REPL 的完整步骤见 [esp32/README.md](esp32/README.md)。
+
+## 给 Agent 用（MCP + Skill）
+
+- `mcp/server.py`：Windows 电脑操控 MCP 服务（截图、鼠标、键盘、窗口、UIA 找元素、说话）
+- `skill/SKILL.md`：技能说明（安装、调用、边界）
+
+## 测试
+
+```bash
+python tests/test_stream.py       # 流式切句：不重复、不播残句、取消/异常安全
+python tests/test_ops_safety.py   # 下载安全边界：文件名/重名/大小/扩展名/BV/确认词
+python tests/bench_llm.py -n 6    # 主备模型 TTFT / 首句 / 整段 独立基准
+python live.py --simulate asr/test/sim/*.wav   # 离线回放唤醒 → 指令 → 静默
+python live.py --replay  wav1 wav2              # 实时节奏注入（验证播放中打断/门控，需喇叭）
+```
 
 ## 状态
 
-- [x] v0.1 MCP 服务：截图、鼠标、键盘、窗口、UIA 找元素
-- [x] v0.1 Skill 说明书
-- [x] v0.2 本地离线语音（SenseVoiceSmall + sherpa-onnx）实时转写
-- [x] v0.3 会说话 + 语音助手：`speak` 工具（SAPI 中文离线播报）、`voice_assistant.py`（麦克风→`ear/command.json`；Agent 写 `ear/status.json`→喇叭念）、`start-voice.bat` 一键启动
-- [ ] v0.4 端到端演示录像与发布
+- [x] 快路径 / 回声 / 流式按句播报 / 思考前缀 / 硬预算
+- [x] 唤醒词宽松匹配（Hey Buddy 的几十种误听写法）、静默词、播放中打断
+- [x] B 站链路：搜博主 → 最新视频 → 下载（yt-dlp + ffmpeg，失败退 html5 直链）
+- [x] TOML 配置 + 启动校验 + 本地覆盖
+- [x] 风险分级、二次确认、同句确认、下载安全边界与取消清理
+- [x] ESP8266 硬件桥：急停键 / 状态灯 / 唤醒键（协议闭环已验证）
+- [x] 自动化测试：流式状态机、下载安全、独立 LLM 基准
+- [ ] 真实麦克风长时间现场测试（留给用户验收）
+- [ ] 真人感音色挑选与默认值定稿（见 docs/VOICE.md）
+- [ ] 仓库结构拆分 `voicepilot/`（接口冻结后再迁）
 
-启动与长期使用见 [docs/STARTUP.md](docs/STARTUP.md)。
+## 更多文档
+
+- [docs/INSTALL.md](docs/INSTALL.md) 安装与依赖
+- [docs/STARTUP.md](docs/STARTUP.md) 日常启动与长期使用
+- [docs/SECURITY.md](docs/SECURITY.md) 安全边界
+- [docs/VOICE.md](docs/VOICE.md) 音色挑选
+- [esp32/README.md](esp32/README.md) 硬件
+- [docs/REVIEW_round1.md](docs/REVIEW_round1.md) / [docs/REVIEW_round2.md](docs/REVIEW_round2.md) 外部评审记录
 
 ## License
 
 MIT
-
-## 语音助手（能听会说）
-
-| 想做什么 | 怎么做 |
-|---|---|
-| 一键启动（麦克风 + 喇叭） | 双击 `start-voice.bat`（或终端里 `python voice_assistant.py`） |
-| 只测喇叭 | `python mcp/tts.py "你好，我是 VoicePilot"` |
-| 只测耳朵 | `python voice_assistant.py --once` |
-| 不用麦克风、只听 Agent 状态播报 | `python voice_assistant.py --relay` |
-| 列麦克风 | `python voice_assistant.py --list` |
-
-数据走 `ear/` 文件队列：`command.json`（你说的话）→ Agent 干活 → `status.json`（`{"ts":"…","state":"working","note":"正在打开记事本"}`）→ 喇叭念出来。
-
-## 延迟说明
-
-每一轮「看一眼 + 动一下」里，本地动作都在 **5–300ms** 内（`get_screen_info` ~0ms、`list_windows` ~1ms、`move_mouse` ~200ms、`screenshot` ~250ms），**主要等待来自大模型 API 的往返**（实测单次 1.5–4 秒，突发时 10 秒）。这是模型服务的速度，不是本机配置的问题。想更快：用 `find_elements` 代替截图、别一次看全屏、能合并的步骤合并。

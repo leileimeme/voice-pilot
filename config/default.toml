@@ -6,16 +6,17 @@
 # 主模型 / 备用模型（同时发请求，谁先出整句谁上）
 model = "glm-5.3-flash"
 fallback_model = "deepseek-v4.1-flash"
-# 两个模型对冲竞速（true=都发；false=只用主模型）
+# 条件竞速：主模型先发；hedge_delay_s 后还没首字才拉备用模型；主模型近期不稳则同时发
 race = true
+hedge_delay_s = 0.35
 base_url = "https://xn--ai-xg4e312c.com/v1"
 # api_key 留空 = 自动从 ~/.workbuddy/models.json 取
 api_key = ""
 timeout_s = 15
 # 硬预算（秒）：到点必须开口；已出整句照播，没出就给兜底话术
-budget_s = 1.8
+budget_s = 1.95
 # 多久没出字就补一句「让我想一下，请稍等」（秒）
-think_after_s = 0.8
+think_after_s = 0.7
 reasoning_effort = "none"
 max_tokens = 60
 temperature = 0.5
@@ -41,7 +42,7 @@ think_text = "让我想一下，请稍等。"
 wake_reply = "我在。"
 silent_text = "好的，我安静。"
 echo_delay_s = 0.15
-budget_text = "这个我还没想好，你等会儿再问我。"
+budget_text = "这个问题我暂时没想好。"
 
 [audio]
 # 普通说话：能量阈值（0.012 适合普通麦克风；噪音大调到 0.02-0.03）

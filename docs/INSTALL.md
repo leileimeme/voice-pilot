@@ -5,6 +5,32 @@
 - Windows 10 / 11（x64）
 - Python 3.10+（`python --version` 能输出版本号即可）
 - 一个能连 MCP 的 Agent：WorkBuddy、Claude Code、Cursor 等
+- 麦克风和喇叭（语音对话要；只跑 `--bench` / 测试则不用）
+
+## 0. 装语音主程序（实时语音 + 快路径 + B 站链路）
+
+```bash
+pip install -r requirements.txt
+python live.py --bench        # 不接麦克风，先确认能跑
+python live.py --live         # 接麦克风实时对话（先喊 Hey Buddy）
+```
+
+可选：
+
+- ffmpeg（B 站下载高画质）：放到 `.cache/ffmpeg/bin/ffmpeg.exe`，或装到 PATH
+- 硬件桥：`pip install pyserial`，板子步骤见 `esp32/README.md`
+- 配置覆盖：把 `config/local.toml.example` 复制成 `config/local.toml` 改（不进 git）
+
+依赖说明：
+
+| 包 | 用途 | 缺了会怎样 |
+|---|---|---|
+| comtypes / pycaw | SAPI 合成 / 系统音量 | 不能说话/调音量 |
+| sounddevice / soundfile / numpy | 麦克风、wav | 不能实时听 |
+| sherpa-onnx | 本地 ASR（SenseVoiceSmall） | 不能识别；模型在 `asr/` 下（首次用需下载） |
+| requests | B 站 API | B 站链路不可用 |
+| yt-dlp / edge-tts | 下载 / 预渲染短语 | 退回直链下载 / 固定短语退回 SAPI |
+| pyserial / esptool | ESP8266 硬件桥 / 烧固件 | 跳过硬件，语音不受影响 |
 
 ## 2. 拉代码 + 装依赖
 

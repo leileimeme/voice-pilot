@@ -46,6 +46,24 @@ def ops_window(cfg: dict) -> float:
 
 METRICS = ROOT / "logs" / "metrics.jsonl"
 
+# 每模型近期表现（熔断/条件竞速用）：TTFT 滑动均值、连续失败数
+_MODEL_STATS: dict = {}
+_MSTAT_LOCK = threading.Lock()
+
+
+def _model_note(model: str, first_ms: float | None, error: str | None = None) -> None:
+    with _MSTAT_LOCK:
+        st = _MODEL_STATS.setdefault(model, {"ttft": None, "n": 0, "fails": 0})
+        if error:
+            st["fails"] = st.get("fails", 0) + 1
+            return
+        st["fails"] = 0
+        if first_ms:
+            n = st.get("n", 0)
+            ttft = st.get("ttft") or first_ms
+            st["ttft"] = round((ttft * n + first_ms) / (n + 1))
+            st["n"] = min(n + 1, 20)
+
 
 # ---------------------------------------------------------------------------
 # 配置（模型 / 语音 / 操作 / 硬件）：config/default.toml + config/local.toml
@@ -169,31 +187,39 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
                     for p in (peers or []):
                         if p is not state:
                             p["cancel"].set()
+                    if state.get("cancel") is not None:
+                        state["cancel"].clear()   # 自己赢了，别被自己的取消标志挡住后续句子
                 buf += piece
                 full += piece
-                state["buf"] = full
+                state["buf"] = buf
+                state["all"] = full
                 while True:
                     m = re.search(r"[。！？!?，,；;\n]", buf)
-                    cut = None
-                    if m and (m.end() >= 4 or len(buf) >= 14):
+                    if m:
                         cut = m.end()
-                    elif len(buf) >= 14:
-                        cut = 14
-                    if cut is None:
+                    elif len(buf) >= 16:
+                        cut = 16
+                    else:
                         break
                     sent, buf = buf[:cut], buf[cut:]
+                    state["buf"] = buf
                     sent = sent.strip().rstrip("，,；;")
-                    if len(sent) >= 2:
+                    if len(sent) >= 3:
                         meta["sentences"] += 1
                         state["first"] = True
+                        state["spoken"] = True
                         on_sentence(sent)
         # 尾巴（没标点的剩余）：没被用户取消就播；
         # 预算到点时也播（宁可说半句，也别一声不吭），除非已经全空
         if buf.strip() and not (cancel is not None and cancel.is_set()):
-            if meta["aborted"] in (None, "budget") and len(buf.strip()) >= 2:
+            if meta["aborted"] is None and len(buf.strip()) >= 3:
+                state["_tail_done"] = True
                 meta["sentences"] += 1
                 state["first"] = True
+                state["spoken"] = True
+                state["buf"] = ""
                 on_sentence(buf.strip())
+                buf = ""
     except Exception as e:
         meta["error"] = str(e)[:120]
     finally:
@@ -203,11 +229,13 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
             pass
         # 兜底：如果预算到点时已收到一些字但还没攒成句（没标点），把已有内容作为尾句播出去
         tail = buf.strip()
-        if tail and len(tail) >= 2 and not (cancel is not None and cancel.is_set()):
-            if meta["aborted"] in (None, "budget") and not state.get("_tail_done"):
+        if tail and len(tail) >= 3 and not (cancel is not None and cancel.is_set()):
+            if meta["aborted"] is None and not state.get("_tail_done"):
                 state["_tail_done"] = True
                 meta["sentences"] += 1
                 state["first"] = True
+                state["spoken"] = True
+                state["buf"] = ""
                 on_sentence(tail)
     meta["ms"] = round((time.time() - t_start) * 1000)
     meta["full"] = full
@@ -304,6 +332,12 @@ class LiveEngine:
             pass
         self.quiet = True
         self.stop_speaking()
+        try:
+            import voice_ops
+            if voice_ops.cancel_job():
+                print("[hw] 急停：已取消下载", flush=True)
+        except Exception:
+            pass
         self.set_state("mute")
         print("[hw] 急停：已停播并静默", flush=True)
 
@@ -401,6 +435,11 @@ class LiveEngine:
             self.stop_speaking()
             self.quiet = True
             self._pending_confirm = None
+            try:
+                import voice_ops
+                voice_ops.cancel_job()
+            except Exception:
+                pass
             self.set_state("mute")
             self.say(wk["silent_text"])
             rec["path"] = act["kind"]
@@ -408,8 +447,18 @@ class LiveEngine:
             self._metric(rec)
             return rec
 
+        # 0.45) 同句确认：「下载何同学的最新视频，确认」→ 剥掉确认词再看
+        inline_ok = False
+        try:
+            import voice_ops as _vo
+            _base, inline_ok = _vo.strip_inline_confirm(text)
+            if inline_ok:
+                text = _base
+        except Exception:
+            pass
+
         # 0.5) 上一轮中风险操作说「确认/下载」→ 现在去做
-        pend = self._take_confirm(text)
+        pend = None if inline_ok else self._take_confirm(text)
         if pend is not None:
             import voice_ops
             self.quiet = False
@@ -426,15 +475,30 @@ class LiveEngine:
             return rec
 
         # 1) 本地快路径：立刻回声 + 直达
+        #    webbrowser.open 会阻塞 100-320ms（等浏览器 IPC），放后台线程跑，
+        #    先应声再动作：用户听到回应 <10ms，网页随后弹出。
         if act:
             self._say_metric(fastcore.ack_phrase(act))
             self.set_state("act")
-            rec["action"] = fastcore.run(act)
             rec["path"] = "fast:" + act["kind"]
             rec["risk"] = "low"
             rec["t_ack"] = round((time.time() - t_heard) * 1000)
             rec["t_first_audio"] = rec["t_ack"]
+            act_ = dict(act)
             reply = fastcore.quick_reply(act)
+            if act["kind"] in ("open_url", "search", "settings"):
+                def _bg(a=act_, rep=reply):
+                    r = fastcore.run(a)
+                    rec["action"] = r
+                    if rep and rep != fastcore.ack_phrase(a) and not self.quiet:
+                        self.say(rep)
+                    rec["t_action"] = round((time.time() - t0) * 1000)
+                    self._metric(rec)
+                threading.Thread(target=_bg, daemon=True, name="vp-fast").start()
+                rec["t_actionable"] = rec["t_ack"]
+                self.set_state("listen")
+                return rec
+            rec["action"] = fastcore.run(act)
             if reply and reply != fastcore.ack_phrase(act) and not self.quiet:
                 self.say(reply)
             rec["t_actionable"] = round((time.time() - t_heard) * 1000)
@@ -447,7 +511,7 @@ class LiveEngine:
         try:
             import voice_ops
             oact = voice_ops.parse(text)
-            if oact is not None and voice_ops.needs_confirm(oact):
+            if oact is not None and voice_ops.needs_confirm(oact) and not inline_ok:
                 # 中风险：先问一句，用户说「确认/下载」才动手
                 prompt = voice_ops.confirm_prompt(oact)
                 oact["_prompt"] = prompt
@@ -471,6 +535,8 @@ class LiveEngine:
                 if pending is not None:
                     rec["path"] = "ops:" + pending.get("kind", "?")
                     rec["risk"] = voice_ops.risk_level(oact)
+                    if inline_ok:
+                        rec["confirmed"] = True
                     rec["t_ack"] = round((time.time() - t_heard) * 1000)
                     rec["t_first_audio"] = rec["t_ack"]
                     rec["t_actionable"] = rec["t_ack"]
@@ -486,19 +552,22 @@ class LiveEngine:
         self.set_state("think")
         self._say_metric(wk["ack_text"])
         rec["t_ack"] = round((time.time() - t_heard) * 1000)
-        first_audio = {"t": rec["t_ack"], "played": 0}
+        first_audio = {"t": rec["t_ack"], "played": 0, "sent_t": None}
         ctx = {"first": first_audio, "req": req_id}
         cancel = self._cancel
         budget = float(self.cfg["llm"].get("budget_s", 2.0))
         deadline = time.time() + budget
-        think_after = float(self.cfg["llm"].get("think_after_s", 0.8))
+        think_after = float(self.cfg["llm"].get("think_after_s", 0.7))
         think_delay = max(0.05, think_after - float(wk.get("echo_delay_s", 0.15)))
 
         def on_sentence(s):
             if ctx["req"] != getattr(self, "_req_id", 0) or cancel.is_set():
                 return
+            now = time.time()
+            if first_audio["sent_t"] is None:
+                first_audio["sent_t"] = round((now - t_heard) * 1000)
             if first_audio["played"] == 0:
-                first_audio["t"] = round((time.time() - t_heard) * 1000)
+                first_audio["t"] = round((now - t_heard) * 1000)
             first_audio["played"] += 1
             self._say_metric(s)
 
@@ -524,18 +593,45 @@ class LiveEngine:
                     win["state"] = st
                 on_sentence(sent)
 
-            llm_stream(self.cfg, text, cb, deadline=deadline, cancel=st["cancel"],
-                       model=m, state=st, peers=states)
+            try:
+                _full, meta = llm_stream(self.cfg, text, cb, deadline=deadline, cancel=st["cancel"],
+                                         model=m, state=st, peers=states)
+                _model_note(m, meta.get("first_ms"), meta.get("error") or
+                            ("empty" if meta.get("first_ms") is None else None))
+            except Exception as e:
+                _model_note(m, None, str(e)[:80])
 
         models = [self.cfg["llm"]["model"]]
         fb = self.cfg["llm"].get("fallback_model")
         if fb and fb != models[0] and self.cfg["llm"].get("race", True):
             models.append(fb)
         states: list = [{"cancel": threading.Event(), "first": False, "meta": None,
-                         "buf": ""} for _ in models]
-        for m, st in zip(models, states):
-            threading.Thread(target=race_call, args=(m, st), daemon=True,
-                             name="vp-llm-" + m).start()
+                         "buf": "", "model": m} for m in models]
+        # 条件竞速：主模型先发，等 hedge_delay_s 还没首字才拉备用；主模型
+        # 近期不稳（连续失败≥2 或平均 TTFT>1.2s）则同时发（并行上限 = 2）
+        hedge = float(self.cfg["llm"].get("hedge_delay_s", 0.35))
+        st0 = _MODEL_STATS.get(models[0]) or {}
+        if st0.get("fails", 0) >= 2 or (st0.get("ttft") and st0["ttft"] > 1200):
+            hedge = 0.0
+        threading.Thread(target=race_call, args=(models[0], states[0]), daemon=True,
+                         name="vp-llm-" + models[0]).start()
+        if len(models) > 1:
+            def hedge_start():
+                t0h = time.time()
+                while time.time() - t0h < max(0.0, hedge):
+                    if states[0].get("first") or states[0].get("meta") is not None:
+                        return
+                    if cancel.is_set() or time.time() >= deadline:
+                        return
+                    time.sleep(0.01)
+                if not states[0].get("first") and states[0].get("meta") is None and not cancel.is_set():
+                    threading.Thread(target=race_call, args=(models[1], states[1]), daemon=True,
+                                     name="vp-llm-" + models[1]).start()
+            if hedge <= 0:
+                threading.Thread(target=race_call, args=(models[1], states[1]), daemon=True,
+                                 name="vp-llm-" + models[1]).start()
+            else:
+                threading.Thread(target=hedge_start, daemon=True, name="vp-hedge").start()
 
         winner = None
         # 等「先说出一个整句」才算赢；只出字还没成句的，多给 0.25s 攒一下
@@ -543,7 +639,7 @@ class LiveEngine:
         while True:
             with lock:
                 winner = win["state"]
-            if winner is not None:
+            if winner is not None and (winner.get("spoken") or winner.get("meta") is not None):
                 break
             if not cancel.is_set():
                 ch = next((st for st in states if st.get("first")), None)
@@ -554,7 +650,7 @@ class LiveEngine:
                     elif now - first_char_at > 0.25:
                         winner = ch          # 不整句也先播
                         break
-            if any(st["meta"] is not None for st in states) or cancel.is_set() or time.time() >= deadline:
+            if any(st.get("spoken") for st in states) or cancel.is_set() or time.time() >= deadline:
                 break
             time.sleep(0.01)
         # 赢家一定是回调过的那个；如果只是某条流结束了（没出整句），交给下面兜底
@@ -562,40 +658,32 @@ class LiveEngine:
         if winner is None:
             rec["path"] = "llm-empty"
             rec["aborted"] = "budget" if time.time() >= deadline else "cancel"
-            # 到预算还没整句：有任何已到的部分就先播它，别让用户干等
-            partial = next((st.get("buf") or "" for st in states
-                            if (st.get("buf") or "").strip()), "").strip()
             if not self.quiet and not cancel.is_set() and ctx["req"] == getattr(self, "_req_id", 0):
-                if partial and len(partial) >= 2:
-                    first_audio["played"] = 1
-                    first_audio["t"] = round((time.time() - t_heard) * 1000)
-                    self._say_metric(partial[:14])
-                else:
-                    self._say_metric(wk.get("budget_text", "这个我还没想好。"))
+                self._say_metric(wk.get("budget_text", "这个问题我暂时没想好。"))
+                first_audio["played"] = max(first_audio["played"], 1)
             rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
+            rec["t_first_sentence"] = first_audio["sent_t"]
             rec["t_actionable"] = round((time.time() - t_heard) * 1000)
             rec["t_action"] = round((time.time() - t0) * 1000)
+            rec["think_spoken"] = first_audio["played"] > 0 and first_audio["sent_t"] is None
             self._metric(rec)
+            self.set_state("listen")
             return rec
 
         meta = winner["meta"] or {}
-        # 预算到点时 winner 可能还没结束：把它已收到的部分强制播一句（不让用户干等）
         if not winner.get("meta"):
-            pending = next((st.get("buf") or "" for st in states
-                            if st.get("buf") and not st.get("_tail_done")), "").strip()
-            if pending and len(pending) >= 2 and not cancel.is_set():
-                winner["_tail_done"] = True
-                on_sentence(pending[:16])
-                first_audio["played"] = max(first_audio["played"], 1)
-            meta = {"model": meta.get("model") or next((m for m, st in zip(models, states) if st is winner), None),
-                    "first_ms": winner.get("first_ms"), "aborted": "budget"}
+            # 赢家还在出字（已经播了整句）：不等它结束，剩下的话线程自己会播完
+            meta = {"model": next((m for m, st in zip(models, states) if st is winner), None),
+                    "first_ms": winner.get("first_ms"), "aborted": None}
         rec["model"] = meta.get("model") or next((m for m, st in zip(models, states) if st is winner), None)
         rec["first_ms"] = meta.get("first_ms") or winner.get("first_ms")
         rec["path"] = "llm"
         rec["sentences_played"] = first_audio["played"]
-        rec["reply"] = (winner.get("buf") or meta.get("full") or "")[:200]
+        rec["reply"] = (meta.get("full") or winner.get("all") or winner.get("buf") or "")[:200]
         rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
-        rec["t_actionable"] = round((time.time() - t_heard) * 1000)
+        rec["t_first_sentence"] = first_audio["sent_t"]
+        # t_actionable = 用户拿到完整第一句的时刻（没整句则取预算到点返回时刻）
+        rec["t_actionable"] = first_audio["sent_t"] if first_audio["sent_t"] is not None else round((time.time() - t_heard) * 1000)
         rec["t_action"] = round((time.time() - t0) * 1000)
         self._metric(rec)
         self.set_state("listen")
@@ -728,85 +816,122 @@ class MicLoop:
                             time.sleep(0.5)
         return out
 
-    def run(self) -> None:
+    def _on_audio(self, x, st: dict) -> None:
+        """真实麦克风的回调逻辑（可被 replay() 注入间接测试）。"""
         import numpy as np
-        import sounddevice as sd
-        buf: list = []
-        active = False
-        sil = 0
-        speech = 0
-        print(f"[live] 监听中（阈值 {self.threshold}，先喊 Hey Buddy）…", flush=True)
-        self.eng.say("语音助手准备好了，喊我 Hey Buddy。")
-        self.during_play = False
-
-        def callback(indata, _frames, _time, _status):
-            nonlocal active, sil, speech, buf
+        if st.get("lock") is not None and not st["lock"].acquire(blocking=False):
+            return  # 上一帧 ASR 还没跑完（播放打断那几条），丢帧不排队
+        try:
             now = time.time()
-            x = indata[:, 0].astype(np.float32).copy()
-            level = float(np.sqrt(np.mean(np.square(x))) + 1e-9)
             playing = self.eng.voice.busy()
             if playing:
                 self.during_play = True
                 self.gate_until = now + self.gate_tail
-                # 播放中：仍然收帧，但门槛更高、片段更短，只用来抓「打断词/唤醒词」
                 thr = float(self.eng.cfg["audio"].get("interrupt_threshold", 0.02))
-                if level > thr:
-                    speech += 1
-                    buf.append(x)
-                    if speech >= 3:
-                        active = True
-                        sil = 0
-                    if len(buf) > int(float(self.eng.cfg["audio"].get("interrupt_max_s", 1.6)) * 1000 / self.FRAME_MS):
-                        buf = buf[-int(1.0 * 1000 / self.FRAME_MS):]
+                if float(np.sqrt(np.mean(np.square(x))) + 1e-9) > thr:
+                    st["speech"] += 1
+                    st["buf"].append(x)
+                    if st["speech"] >= 3:
+                        st["active"] = True
+                        st["sil"] = 0
+                    mx = int(float(self.eng.cfg["audio"].get("interrupt_max_s", 1.6)) * 1000 / self.FRAME_MS)
+                    if len(st["buf"]) > mx:
+                        st["buf"] = st["buf"][-int(1.0 * 1000 / self.FRAME_MS):]
                 else:
-                    if active:
-                        sil += 1
-                        buf.append(x)
-                        if sil >= 5:      # 播放中 150ms 静音就切，动作要快
-                            active = False; speech = 0; sil = 0
-                            audio = np.concatenate(buf); buf = []
+                    if st["active"]:
+                        st["sil"] += 1
+                        st["buf"].append(x)
+                        if st["sil"] >= 5:
+                            st["active"] = False
+                            st["speech"] = 0
+                            st["sil"] = 0
+                            audio = np.concatenate(st["buf"])
+                            st["buf"] = []
                             if len(audio) / self.SR >= 0.12:
                                 text = self.asr(audio)
                                 if self.process_text(text, time.time() - 0.17, during_play=True):
                                     self.during_play = False
-                    else:
-                        speech = 0
-                        buf.clear()
                 return
-            # 刚播完：冷却一下，避免把尾音当用户说话
             if now < self.gate_until:
-                if active:
-                    active = False; buf = []; speech = 0; sil = 0
+                if st["active"]:
+                    st["active"] = False
+                    st["buf"] = []
+                    st["speech"] = 0
+                    st["sil"] = 0
                 return
             self.during_play = False
-            if not active:
-                if level > self.threshold:
-                    speech += 1
-                    buf.append(x)
-                    if speech >= 3:
-                        active = True
-                        sil = 0
+            if not st["active"]:
+                if float(np.sqrt(np.mean(np.square(x))) + 1e-9) > self.threshold:
+                    st["speech"] += 1
+                    st["buf"].append(x)
+                    if st["speech"] >= 3:
+                        st["active"] = True
+                        st["sil"] = 0
                 else:
-                    speech = 0
-                    if buf:
-                        buf.clear()
+                    st["speech"] = 0
+                    if st["buf"]:
+                        st["buf"].clear()
             else:
-                buf.append(x)
-                if level < self.threshold:
-                    sil += 1
+                st["buf"].append(x)
+                if float(np.sqrt(np.mean(np.square(x))) + 1e-9) < self.threshold:
+                    st["sil"] += 1
                 else:
-                    sil = 0
-                if sil >= self.sil_needed:
-                    active = False
-                    speech = 0
-                    audio = np.concatenate(buf)
-                    buf = []
-                    sil = 0
+                    st["sil"] = 0
+                if st["sil"] >= self.sil_needed:
+                    st["active"] = False
+                    st["speech"] = 0
+                    audio = np.concatenate(st["buf"])
+                    st["buf"] = []
+                    st["sil"] = 0
                     if len(audio) / self.SR >= self.min_speech:
                         text = self.asr(audio)
                         t_heard = time.time()
                         if self.process_text(text, t_heard - 0.17):
                             self.gate_until = time.time() + self.gate_tail
+        except Exception as e:
+            if os.environ.get("VP_DEBUG"):
+                print("[mic] on_audio err:", e, flush=True)
+        finally:
+            try:
+                if st.get("lock") is not None:
+                    st["lock"].release()
+            except Exception:
+                pass
+
+    def replay(self, wavs: list[str], realtime: bool = True) -> None:
+        """自动化替身（评审要求）：按真实时间节奏把 wav 当麦喂进 _on_audio。
+        不依赖物理麦克风就能验证：播放中打断、播完门控、静默、唤醒。"""
+        import wave
+        import numpy as np
+        st = {"buf": [], "active": False, "sil": 0, "speech": 0,
+              "lock": threading.Lock()}
+        for w in wavs:
+            with wave.open(w, "rb") as f:
+                rate, n = f.getframerate(), f.getnchannels()
+                raw = f.readframes(f.getnframes())
+            x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            if n > 1:
+                x = x.reshape(-1, n).mean(axis=1)
+            if rate != self.SR:
+                n2 = int(len(x) * self.SR / rate)
+                x = np.interp(np.linspace(0, len(x) - 1, n2), np.arange(len(x)), x).astype("float32")
+            print(f"--- replay {Path(w).name} ({len(x) / self.SR:.2f}s, playing={self.eng.voice.busy()}) ---", flush=True)
+            for i in range(0, len(x), self.FRAME):
+                self._on_audio(x[i:i + self.FRAME], st)
+                if realtime:
+                    time.sleep(self.FRAME_MS / 1000.0)
+
+    def run(self) -> None:
+        import numpy as np
+        import sounddevice as sd
+        print(f"[live] 监听中（阈值 {self.threshold}，先喊 Hey Buddy）…", flush=True)
+        self.eng.say("语音助手准备好了，喊我 Hey Buddy。")
+        self.during_play = False
+        st = {"buf": [], "active": False, "sil": 0, "speech": 0,
+              "lock": threading.Lock()}
+
+        def callback(indata, _frames, _time, _status):
+            self._on_audio(indata[:, 0].astype(np.float32).copy(), st)
 
         with sd.InputStream(samplerate=self.SR, channels=1, dtype="float32",
                             blocksize=self.FRAME, device=self.dev, callback=callback):
@@ -887,12 +1012,18 @@ def main() -> None:
     ap.add_argument("--once", metavar="TEXT", help="处理一句文本")
     ap.add_argument("--bench", action="store_true", help="内置基准")
     ap.add_argument("--simulate", nargs="+", metavar="WAV", help="用音频文件当输入自测")
+    ap.add_argument("--replay", nargs="+", metavar="WAV", help="实时节奏注入 wav（验证播放中打断/门控，需真喇叭）")
     args = ap.parse_args()
     if args.bench:
         bench(); return
     eng = LiveEngine()
     if args.simulate:
         simulate(eng, args.simulate); return
+    if args.replay:
+        loop = MicLoop(eng)
+        loop.replay(args.replay, realtime=True)
+        time.sleep(1.5)
+        return
     if args.once:
         r = eng.handle(args.once)
         print(json.dumps(r, ensure_ascii=False, indent=2))

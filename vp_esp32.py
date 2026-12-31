@@ -70,6 +70,11 @@ class Esp32Bridge:
         if not port:
             print("[esp32] 没找到 CH340 串口，跳过（不影响语音主程序）", flush=True)
             return False
+        try:
+            import serial  # noqa: F401
+        except Exception:
+            print("[esp32] 没装 pyserial（pip install pyserial），硬件功能跳过，语音不受影响", flush=True)
+            return False
         self._th = threading.Thread(target=self._loop, name="vp-esp32", daemon=True)
         self._th.start()
         return True

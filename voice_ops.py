@@ -246,11 +246,31 @@ def _check_file(fp: str, c: dict) -> dict:
     return {"ok": True, "file": fp, "size": size}
 
 
+def _cleanup_partials(out_dir: str, bvid: str) -> int:
+    """取消/失败后清掉 yt-dlp 留下的 .part/.ytdl 临时文件与半成品。"""
+    n = 0
+    try:
+        for fn in os.listdir(out_dir):
+            if bvid in fn and (fn.endswith(".part") or fn.endswith(".ytdl") or ".part-" in fn):
+                try:
+                    os.remove(os.path.join(out_dir, fn))
+                    n += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return n
+
+
 def download_video(bvid: str, out_dir: str | None = None) -> dict:
     """下载：优先 yt-dlp + ffmpeg 合并高画质；失败再退官方 html5 直链。"""
     c = ops_cfg()
     if not _BVID_RE.match(bvid or ""):
         return {"ok": False, "status": "failed", "error": "视频编号不合法"}
+    with _job_lock:
+        JOB.update({"id": f"{int(time.time() * 1000)}", "status": "running",
+                    "step": "resolve", "error": None, "file": None, "bvid": bvid})
+        JOB["cancel"].clear()
     out_dir = out_dir or c["download_dir"]
     os.makedirs(out_dir, exist_ok=True)
     url = f"https://www.bilibili.com/video/{bvid}"
@@ -274,6 +294,18 @@ def download_video(bvid: str, out_dir: str | None = None) -> dict:
         }
         if ff_dir:
             opts["ffmpeg_location"] = ff_dir
+
+        def _prog_hook(d):
+            try:
+                st = d.get("status")
+                with _job_lock:
+                    JOB["step"] = "download" if st in ("downloading", "finished") else JOB.get("step")
+                if JOB["cancel"].is_set():
+                    raise yt_dlp.utils.DownloadCancelled("cancelled by user")
+            except AttributeError:
+                pass
+
+        opts["progress_hooks"] = [_prog_hook]
         if not _dl_lock_wait(3.0):
             return {"ok": False, "status": "busy", "error": "上一个下载还没收尾，稍等"}
         try:
@@ -289,12 +321,21 @@ def download_video(bvid: str, out_dir: str | None = None) -> dict:
             else:
                 _after["file"] = fp
                 _after["last"] = time.time()
+                with _job_lock:
+                    JOB.update({"status": "success", "step": "done", "file": fp})
                 return {"ok": True, "status": "success", "file": fp, "size": chk.get("size"),
                         "title": _safe_name(info.get("title") or bvid, bvid), "how": "yt-dlp"}
         except Exception as e:
             last_err = str(e)[:120]
+            if JOB["cancel"].is_set():
+                _cleanup_partials(out_dir, bvid)
+                with _job_lock:
+                    JOB.update({"status": "cancelled", "error": "cancelled"})
+                return {"ok": False, "status": "cancelled", "error": "已取消"}
 
     # 兜底：官方 html5 可播地址（普通清晰度，但稳定）
+    with _job_lock:
+        JOB["step"] = "fallback"
     try:
         d = _http_json(f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}", tag="view")
         data = d.get("data") or {}
@@ -323,6 +364,14 @@ def download_video(bvid: str, out_dir: str | None = None) -> dict:
                     pass
                 return {"ok": False, "status": "failed", "error": f"返回类型不对：{ctype[:40]}"}
             while True:
+                if JOB["cancel"].is_set():
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                    with _job_lock:
+                        JOB.update({"status": "cancelled", "error": "cancelled"})
+                    return {"ok": False, "status": "cancelled", "error": "已取消"}
                 b = r.read(1 << 16)
                 if not b:
                     break
@@ -335,8 +384,13 @@ def download_video(bvid: str, out_dir: str | None = None) -> dict:
                         pass
                     return {"ok": False, "status": "failed", "error": f"文件超过 {c['max_download_mb']}MB 上限"}
                 f.write(b)
+        with _job_lock:
+            JOB.update({"status": "success", "step": "done", "file": fp})
         return {"ok": True, "status": "success", "file": fp, "size": total, "title": stem, "how": "playurl"}
     except Exception as e:
+        with _job_lock:
+            JOB.update({"status": "cancelled" if JOB["cancel"].is_set() else "failed",
+                        "error": str(e)[:80]})
         return {"ok": False, "status": "failed", "error": f"下载失败：{str(e)[:80]}"}
 
 
@@ -419,6 +473,20 @@ _AFFIRM_RE = re.compile(
     r"确认下载|好的下载|可以下载|下载吧|那就下载|那就下吧|立刻下载|马上下载)[吧啊呀嘛了的吧]*$")
 
 
+_INLINE_CONFIRM_TAIL = re.compile(
+    r"(?:[,，、\s]*(?:帮我)?(?:确认|确定|下载吧|下单|就这个|立刻下载|马上|开始下载|现在就下|下吧))+[吧啊呀嘛了的]*$")
+
+
+def strip_inline_confirm(text: str) -> tuple[str, bool]:
+    """「下载何同学的最新视频 确认」→ ("下载何同学的最新视频", True)：同句带确认词。"""
+    t = (text or "").strip()
+    if re.search(r"(?:下载|保存|存下来)", t) and _INLINE_CONFIRM_TAIL.search(t):
+        base = _INLINE_CONFIRM_TAIL.sub("", t).strip(" ，。,.!！?？")
+        if len(base) >= 2 and re.search(r"(?:下载|保存|存下来)", base):
+            return base, True
+    return t, False
+
+
 def is_affirmative(text: str) -> bool:
     t = re.sub(r"[\s，。,.!！?？、]", "", (text or "").lower())
     if not t or len(t) > 8:
@@ -428,6 +496,24 @@ def is_affirmative(text: str) -> bool:
 
 # 最近打开过的视频：说「下载这个视频」时直接用它
 LAST = {"video": None}
+
+# 下载任务状态（评审：job_id/status/step/cancel）——供急停/取消用
+JOB = {"id": None, "status": "idle", "step": None, "error": None,
+       "cancel": threading.Event(), "file": None, "bvid": None}
+_job_lock = threading.Lock()
+
+
+def cancel_job() -> bool:
+    """急停/用户取消：置取消位（下载循环/yt-dlp 钩子会看到并中止）。"""
+    with _job_lock:
+        active = JOB.get("status") == "running"
+        JOB["cancel"].set()
+    return active
+
+
+def job_status() -> dict:
+    with _job_lock:
+        return {k: JOB.get(k) for k in ("id", "status", "step", "error", "file", "bvid")}
 
 
 def _last_video():
@@ -502,7 +588,10 @@ def smart_sync(text: str, say=None, act: dict | None = None) -> dict | None:
                     say("下载好了，放在下载文件夹里。")
                     r = {"ok": True, "status": "success", "kind": kind, "video": v, **d}
                 else:
-                    say("没下成，出了点问题。")
+                    if d.get("status") == "cancelled":
+                        say("好，停了。")
+                    else:
+                        say("没下成，出了点问题。")
                     r = {"ok": False, "status": d.get("status", "failed"), "kind": kind,
                          "error": d.get("error"), "video": v}
         else:

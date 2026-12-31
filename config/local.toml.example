@@ -1,0 +1,30 @@
+# 本机私有配置示例：复制成 config/local.toml 再改（local.toml 不进 git）。
+# 只写要覆盖的项，其余沿用 config/default.toml。
+
+[llm]
+# 换模型 / 换服务商
+# model = "glm-5.3-flash"
+# fallback_model = "deepseek-v4.1-flash"
+# base_url = "https://your-endpoint/v1"
+# api_key = "sk-..."          # 留空则尝试从 ~/.workbuddy/models.json 找
+# budget_s = 1.95             # 硬预算（秒）
+
+[voice]
+# 预渲染固定短语用的音色（改完跑 python tts_prerender.py --force）
+fixed_voice = "zh-CN-XiaoxiaoNeural"
+fixed_rate = "+22%"
+
+[audio]
+# 麦克风灵敏度和静音判定，噪音大的环境调大 threshold
+# threshold = 0.012
+# silence_s = 0.55
+
+[ops]
+# 下载保存目录；留空 = 用户目录/Downloads/VoicePilot
+# download_dir = "D:/Downloads/VoicePilot"
+# max_download_mb = 800
+
+[esp32]
+# 没有板子就 enabled = false；端口按设备管理器里的实际 COM 号填
+# enabled = true
+# port = "COM9"

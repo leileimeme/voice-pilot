@@ -1,22 +1,27 @@
 # 怎么启动、怎么一直用
 
-## 先分清三件东西
+## 先分清三种用法
 
-| 部件 | 是什么 | 要不要一直开 |
+| 用法 | 是什么 | 要不要一直开 |
 |---|---|---|
-| **Skill + MCP 服务** | 让 Agent 会看屏幕、动键鼠、会说话 | 不用管：你在 WorkBuddy 里一聊到操作电脑，Agent 会自动调用它（MCP 服务由 WorkBuddy 按需拉起） |
-| **语音助手**（`start-voice.bat`） | 麦克风听你说话 + 喇叭念状态 | 想「张嘴就能干活」时开着；关掉只影响语音，不影响打字聊天 |
+| **实时语音对话**（主用法） | 双击 `start-voice.bat`（= `python live.py --live`）：喊 Hey Buddy → 说一句 → 它边说边做 | 想「张嘴就能用」时开着；关掉只影响语音 |
+| **MCP 服务**（给 Agent 用） | 让 WorkBuddy 等 Agent 会截图、点鼠标、敲键盘、说话 | 不用管：你在对话里一提操作电脑，Agent 会自动调用它 |
 | **本地模型**（SenseVoice 240MB） | 离线识别中文 | 一次性下好，之后不用管 |
 
-## 日常怎么用（推荐顺序）
+## 实时语音怎么用
 
-1. 双击 `start-voice.bat`（窗口留着，最小化即可）。它说「语音助手已启动」。
-2. 对着电脑说一句话，0.65 秒停顿后自动识别，写进 `ear/command.json`。
-3. 在 WorkBuddy 里（同一个会话）说一句：「读一下 `ear/command.json` 的最新指令并执行」——或者让 Agent 轮询这个文件。
-4. Agent 每做一步往 `ear/status.json` 写一行状态，喇叭就会念出来；做完念结果。
+1. 双击 `start-voice.bat`（或终端 `python live.py --live`）。窗口留着，可最小化。
+   启动后会打印 `[esp32] connected COM9 @ 115200`（接板子时），并说「语音助手准备好了，喊我 Hey Buddy。」
+2. 喊 **「Hey Buddy」**（听到「我在。」就是唤醒了）。
+3. 直接说你要什么，比如：
+   - 「打开记事本」「打开哔哩哔哩」「搜索人工智能」「把音量调到 50」「锁屏」
+   - 「打开何同学的最新视频」
+   - 「下载何同学的最新视频」→ 它问「要下载何同学的最新视频吗？说确认我就下。」→ 你说「确认」→ 下载到 `下载\VoicePilot`
+   - 「今天天气怎么样」（走大模型：先说「好的，收到」，0.7 秒没出字说「让我想一下，请稍等」）
+4. 想停：说「安静」「别说了」「不需要」，或按板子上的 FLASH 键 → 立刻闭嘴并静默；再说「Hey Buddy」恢复。
+5. 它在说话时你想打断：直接说「安静 / 停下 / 不用了」。
 
-> 想更省事：直接跟 WorkBuddy 说「开启语音助手模式，每分钟看一次 ear/command.json，有指令就执行并回报」。
-> 这个「常驻会话」可以放在 WorkBuddy 的自动化里（每天/每小时），也能一直开着窗口。
+唤醒后 25 秒内可以连续说，不用每句都喊 Hey Buddy。
 
 ## 想开机自动启动
 
@@ -27,16 +32,33 @@
 ## 不想听语音的时候
 
 - 关掉 `start-voice.bat` 的黑窗口（或 Ctrl+C）。
-- Agent 的 `speak` 工具仍可单独用（它只在被调用时说一句），不启动语音助手也不会受影响。
+- MCP 的 `speak` 工具仍可单独用（只在被调用时说一句），不开语音循环也正常。
+
+## 改配置（不用改代码）
+
+把 `config/local.toml.example` 复制成 `config/local.toml`，只写要覆盖的项（这个文件不进 git）：
+
+| 想改什么 | 写在哪 | 例子 |
+|---|---|---|
+| 换模型/换服务商/预算 | `[llm]` | `model = "glm-5.3-flash"`、`budget_s = 1.95` |
+| 换音色/语速 | `[voice]` + 重跑 `tts_prerender.py --force` | `fixed_voice = "zh-CN-YunxiNeural"` |
+| 麦克风灵敏度 | `[audio]` | 环境吵就 `threshold = 0.02` |
+| 下载目录/大小上限/是否二次确认 | `[ops]` | `download_dir = "D:/Downloads/VoicePilot"` |
+| 硬件端口/关掉硬件 | `[esp32]` | `port = "COM9"`、`enabled = false` |
+
+生效检查：`python vp_config.py` 会打印最终配置并校验（不合法会直接报错退出）。
 
 ## 常见问题
 
 | 现象 | 处理 |
 |---|---|
-| 双击 bat 一闪而过 | 右键 → 编辑，确认 `PY` 路径存在；或在终端里 `python voice_assistant.py` 看报错 |
-| 没反应 / 听不到 | `python voice_assistant.py --list` 看设备号，加 `--device 1` 指定麦克风；环境吵就把 `--threshold` 调到 0.02 |
+| 喊 Hey Buddy 没反应 | 看窗口有没有 `[ignored·未唤醒]`：有说明识别到了但没匹配唤醒词，再喊清楚一点；没有说明麦克风没声音，检查系统默认输入设备 / `threshold` |
+| 它说话时把自己当成用户 | 播报时门控会自动丢帧；仍误触发时把 `[audio] gate_tail_s` 调到 0.5 |
+| 回复很慢（>2 秒才出声） | 先跑 `python tests/bench_llm.py -n 6` 看是模型服务端慢还是本机慢；服务端抖动时保留 `[llm] budget_s = 1.95`、考虑换 `model` |
+| 下载没成 | 看 `logs/ops.jsonl` 的 `error`；网络类错误自动重试 1 次 |
+| 双击 bat 一闪而过 | 右键 → 编辑，确认 `PY` 路径存在；或在终端里 `python live.py --live` 看报错 |
 | 喇叭不出声 | `python mcp/tts.py "测试"` 单独测；仍没声查系统音量与默认输出设备 |
-| 只想看文件队列状态 | `python voice_assistant.py --status` |
+| 板子灯不亮/急停没反应 | 看 `esp32/README.md` 的「串口打不开 / 找不着端口」 |
 
 ## 把 voice-pilot 接进 WorkBuddy（一次性的）
 
