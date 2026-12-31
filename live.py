@@ -36,58 +36,23 @@ sys.path.insert(0, str(ROOT / "asr"))
 
 import fastcore  # noqa: E402
 
+
+def ops_window(cfg: dict) -> float:
+    """确认窗口秒数（ops.confirm_window_s）。"""
+    try:
+        return float((cfg.get("ops") or {}).get("confirm_window_s", 12))
+    except Exception:
+        return 12.0
+
 METRICS = ROOT / "logs" / "metrics.jsonl"
-CONF = ROOT / "config.json"
 
 
 # ---------------------------------------------------------------------------
-# 配置（模型 / 语音）
+# 配置（模型 / 语音 / 操作 / 硬件）：config/default.toml + config/local.toml
 # ---------------------------------------------------------------------------
 def load_config() -> dict:
-    cfg = {
-        "llm": {
-            "model": "glm-5.3-flash",          # 首字 ~0.95s（3 模型基准里最快最稳）
-            "fallback_model": "deepseek-v4.1-flash",  # 主模型失败/超时切它
-            "base_url": "https://xn--ai-xg4e312c.com/v1",
-            "api_key": "",
-            "timeout_s": 15,
-            "budget_s": 2.0,            # 硬预算：到点还没说完就先播已到的部分/兜底
-            "reasoning_effort": "none",   # 关掉深度思考：首字 ~1.0s 而不是 2.4s
-            "max_tokens": 60,
-        },
-        "voice": {"rate": 3},
-        "wake": {
-            "words": ["hey buddy", "heybuddy", "hey buddy", "嘿 buddy", "嘿巴迪", "嗨 buddy", "hey 巴迪"],
-            "followup_s": 25,        # 唤醒后多久免唤醒
-            "ack_text": "好的，收到。",
-            "think_text": "让我想一下，请稍等。",
-            "wake_reply": "我在。",
-            "silent_text": "好的，我安静。",
-            "echo_delay_s": 0.15,
-            "budget_text": "这个我还没想好，你等会儿再问我。",
-        },
-        "audio": {"threshold": 0.012, "silence_s": 0.55, "min_speech_s": 0.25,
-                  "gate_tail_s": 0.35, "interrupt_threshold": 0.02, "interrupt_max_s": 1.6},
-    }
-    # 从 WorkBuddy 模型配置取 Key/地址（用户已配好的灵绘AI）
-    try:
-        mp = Path.home() / ".workbuddy" / "models.json"
-        m = json.loads(mp.read_text(encoding="utf-8"))["models"][0]
-        cfg["llm"]["base_url"] = m["url"].rsplit("/chat", 1)[0]
-        cfg["llm"]["api_key"] = m["apiKey"]
-    except Exception:
-        pass
-    if CONF.exists():
-        try:
-            user = json.loads(CONF.read_text(encoding="utf-8"))
-            for k, v in user.items():
-                if isinstance(v, dict):
-                    cfg.setdefault(k, {}).update(v)
-                else:
-                    cfg[k] = v
-        except Exception:
-            pass
-    return cfg
+    import vp_config
+    return vp_config.load()
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +60,8 @@ def load_config() -> dict:
 # ---------------------------------------------------------------------------
 SYSTEM_PROMPT = (
     "你是坐在用户电脑里的语音助手，用大白话聊天："
-    "最多两句、不超过30字；不说术语、不念步骤、不用markdown；"
+    "最多两句、不超过30字，第一句必须是一句完整的话（有标点）；"
+    "不说术语、不念步骤、不输出markdown/代码/列表/括号；"
     "让你做事时先说一句你要做什么，不要反问；不知道就直说不知道。"
 )
 
@@ -118,7 +84,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
                      {"role": "user", "content": user_text}],
         "max_tokens": lc.get("max_tokens", 60),
         "stream": True,
-        "temperature": 0.5,
+        "temperature": lc.get("temperature", 0.5),
     }
     if lc.get("reasoning_effort"):
         body["reasoning_effort"] = lc["reasoning_effort"]
@@ -138,14 +104,34 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
         return None if deadline is None else deadline - time.time()
 
     try:
-        conn.request("POST", path, json.dumps(body).encode(), {
-            "Authorization": "Bearer " + lc["api_key"],
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        })
-        r = conn.getresponse()
-        if r.status != 200:
-            raise RuntimeError(f"HTTP {r.status}: {r.read()[:200]!r}")
+        retries = int(lc.get("retry_connect", 1))
+        for attempt in range(1 + retries):
+            try:
+                conn.request("POST", path, json.dumps(body).encode(), {
+                    "Authorization": "Bearer " + lc["api_key"],
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                })
+                r = conn.getresponse()
+            except (OSError, socket.timeout, TimeoutError, http.client.HTTPException):
+                if attempt < retries and not (cancel is not None and cancel.is_set()):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = http.client.HTTPSConnection(host, 443, timeout=lc.get("timeout_s", 15))
+                    continue
+                raise
+            if r.status >= 500 and attempt < retries and not (cancel is not None and cancel.is_set()):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = http.client.HTTPSConnection(host, 443, timeout=lc.get("timeout_s", 15))
+                continue
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}: {r.read()[:200]!r}")
+            break
         while True:
             if cancel is not None and cancel.is_set():
                 meta["aborted"] = "cancel"
@@ -275,6 +261,10 @@ class LiveEngine:
         self.stats: list[dict] = []
         self.quiet = False
         self._busy_lock = threading.Lock()
+        self._pending_confirm = None      # {"act": dict, "until": float}
+        self._state = "idle"
+        self.esp32 = None
+        self._hw_wake = False
         # 预热：固定短语读进内存（真人感 wav）+ SAPI 热身（动态句 ~10ms）
         try:
             n = self.voice.preload()
@@ -283,6 +273,50 @@ class LiveEngine:
                 print(f"[voice] preloaded {n} phrases", flush=True)
         except Exception:
             pass
+        # 可选 ESP32 桥：不在/打不开就跳过，不影响主程序
+        try:
+            from vp_esp32 import Esp32Bridge
+            self.esp32 = Esp32Bridge(self.cfg, on_stop=self.hard_stop,
+                                     on_wake=self.on_hw_wake, on_status=self._hw_status)
+            self.esp32.start()
+        except Exception as e:
+            if os.environ.get("VP_DEBUG"):
+                print(f"[esp32] skipped: {e}", flush=True)
+
+    # -- 硬件桥回调（P0 急停 / P2 唤醒） -------------------------------------
+    def set_state(self, name: str) -> None:
+        """状态灯：idle/listen/think/act/mute/err。"""
+        self._state = name
+        try:
+            if self.esp32 is not None:
+                self.esp32.state(name)
+        except Exception:
+            pass
+
+    def _hw_status(self, name: str) -> None:
+        pass
+
+    def hard_stop(self) -> None:
+        """物理急停键：不经过 ASR，直接停播 + 静默。"""
+        try:
+            self._cancel.set()
+        except Exception:
+            pass
+        self.quiet = True
+        self.stop_speaking()
+        self.set_state("mute")
+        print("[hw] 急停：已停播并静默", flush=True)
+
+    def on_hw_wake(self) -> None:
+        """物理唤醒键：标记一下，由 MicLoop 的 run() 主线程置 awake（线程安全）。"""
+        self._hw_wake = True
+        print("[hw] 唤醒键", flush=True)
+
+    def take_hw_wake(self) -> bool:
+        if not self._hw_wake:
+            return False
+        self._hw_wake = False
+        return True
 
     def _metric(self, rec: dict) -> None:
         self.stats.append(rec)
@@ -304,12 +338,16 @@ class LiveEngine:
         except Exception:
             pass
 
-    def _ops_done(self, r: dict, t_heard: float) -> None:
-        """后台多步操作做完：记一笔耗时。"""
+    def _ops_done(self, r: dict, t_heard: float, text: str = "", confirmed: bool | None = None) -> None:
+        """后台多步操作做完：记一笔结构化耗时/结果。"""
         try:
-            self._metric({"ts": time.strftime("%H:%M:%S"), "ops_done": r.get("kind"),
-                          "ok": r.get("ok"), "ops_ms": r.get("ms"),
+            self._metric({"ts": time.strftime("%H:%M:%S"), "text": text,
+                          "ops_done": r.get("kind"), "ok": r.get("ok"),
+                          "status": r.get("status"), "risk": "medium" if r.get("kind") == "bili_download" else "low",
+                          "confirmed": confirmed, "error": r.get("error"),
+                          "ops_ms": r.get("ms"),
                           "t_total": round((time.time() - t_heard) * 1000)})
+            self.set_state("listen" if r.get("ok") else "err")
         except Exception:
             pass
 
@@ -328,6 +366,25 @@ class LiveEngine:
         if not self.quiet:
             self.say(s)
 
+    # -- 中风险操作的二次确认 -----------------------------------------------
+    def _arm_confirm(self, act: dict) -> str:
+        self._pending_confirm = {"act": act, "until": time.time() + 12.0}
+        return act.get("_prompt") or ""
+
+    def _take_confirm(self, text: str):
+        """若在有效窗口内且用户明确说「确认/下载」，返回待执行的 act。"""
+        p = self._pending_confirm
+        if not p:
+            return None
+        if time.time() > p["until"]:
+            self._pending_confirm = None
+            return None
+        import voice_ops
+        if not voice_ops.is_affirmative(text):
+            return None
+        self._pending_confirm = None
+        return p["act"]
+
     def handle(self, text: str, t_heard: float | None = None) -> dict:
         """处理一句用户话；返回本轮指标 dict。"""
         t0 = time.time()
@@ -343,17 +400,38 @@ class LiveEngine:
             self._cancel.set()
             self.stop_speaking()
             self.quiet = True
+            self._pending_confirm = None
+            self.set_state("mute")
             self.say(wk["silent_text"])
             rec["path"] = act["kind"]
             rec["t_ack"] = round((time.time() - t_heard) * 1000)
             self._metric(rec)
             return rec
 
+        # 0.5) 上一轮中风险操作说「确认/下载」→ 现在去做
+        pend = self._take_confirm(text)
+        if pend is not None:
+            import voice_ops
+            self.quiet = False
+            self.set_state("act")
+            pending = voice_ops.smart(pend.get("raw") or text, say=self._say_metric,
+                                      done=lambda r: self._ops_done(r, t_heard, text, True),
+                                      act=pend)
+            rec["path"] = "ops:" + pend.get("kind", "?")
+            rec["confirmed"] = True
+            rec["t_ack"] = round((time.time() - t_heard) * 1000)
+            rec["t_first_audio"] = rec["t_ack"]
+            rec["t_actionable"] = rec["t_ack"]
+            self._metric(rec)
+            return rec
+
         # 1) 本地快路径：立刻回声 + 直达
         if act:
             self._say_metric(fastcore.ack_phrase(act))
+            self.set_state("act")
             rec["action"] = fastcore.run(act)
             rec["path"] = "fast:" + act["kind"]
+            rec["risk"] = "low"
             rec["t_ack"] = round((time.time() - t_heard) * 1000)
             rec["t_first_audio"] = rec["t_ack"]
             reply = fastcore.quick_reply(act)
@@ -362,27 +440,50 @@ class LiveEngine:
             rec["t_actionable"] = round((time.time() - t_heard) * 1000)
             rec["t_action"] = round((time.time() - t0) * 1000)
             self._metric(rec)
+            self.set_state("listen")
             return rec
 
-        # 1.5) 多步操作（开 B 站→搜博主→最新视频→下载）：后台跑，立刻回应
+        # 1.5) 多步操作（开 B 站→搜博主→最新视频→下载）
         try:
             import voice_ops
-            pending = voice_ops.smart(text, say=self._say_metric,
-                                      done=lambda r: self._ops_done(r, t_heard))
-            if pending is not None:
-                rec["path"] = "ops:" + pending.get("kind", "?")
+            oact = voice_ops.parse(text)
+            if oact is not None and voice_ops.needs_confirm(oact):
+                # 中风险：先问一句，用户说「确认/下载」才动手
+                prompt = voice_ops.confirm_prompt(oact)
+                oact["_prompt"] = prompt
+                self._pending_confirm = {"act": oact,
+                                         "until": time.time() + ops_window(self.cfg)}
+                self._say_metric(prompt)
+                rec["path"] = "ops:confirm"
+                rec["risk"] = "medium"
+                rec["confirmed"] = False
                 rec["t_ack"] = round((time.time() - t_heard) * 1000)
                 rec["t_first_audio"] = rec["t_ack"]
                 rec["t_actionable"] = rec["t_ack"]
-                self._ops_pending = time.time()
                 self._metric(rec)
                 return rec
+            if oact is not None:
+                self.quiet = False
+                self.set_state("act")
+                pending = voice_ops.smart(text, say=self._say_metric,
+                                          done=lambda r: self._ops_done(r, t_heard, text, False),
+                                          act=oact)
+                if pending is not None:
+                    rec["path"] = "ops:" + pending.get("kind", "?")
+                    rec["risk"] = voice_ops.risk_level(oact)
+                    rec["t_ack"] = round((time.time() - t_heard) * 1000)
+                    rec["t_first_audio"] = rec["t_ack"]
+                    rec["t_actionable"] = rec["t_ack"]
+                    self._ops_pending = time.time()
+                    self._metric(rec)
+                    return rec
         except Exception as e:
             rec["ops_error"] = str(e)[:120]
 
         # 2) 大模型路径：先说「好的，收到」，边想边说
-        #    识别完立刻回声；模型超过 ~0.6s 还没出字就补「让我想一下」；
+        #    识别完立刻回声；模型超过 think_after_s（默认 0.8s）还没出字就补「让我想一下」；
         #    硬预算 budget_s（默认 2.0s）：到点强制收手，已出整句照播，没出就给兜底话术
+        self.set_state("think")
         self._say_metric(wk["ack_text"])
         rec["t_ack"] = round((time.time() - t_heard) * 1000)
         first_audio = {"t": rec["t_ack"], "played": 0}
@@ -390,6 +491,8 @@ class LiveEngine:
         cancel = self._cancel
         budget = float(self.cfg["llm"].get("budget_s", 2.0))
         deadline = time.time() + budget
+        think_after = float(self.cfg["llm"].get("think_after_s", 0.8))
+        think_delay = max(0.05, think_after - float(wk.get("echo_delay_s", 0.15)))
 
         def on_sentence(s):
             if ctx["req"] != getattr(self, "_req_id", 0) or cancel.is_set():
@@ -400,10 +503,11 @@ class LiveEngine:
             self._say_metric(s)
 
         def think_whisper():
-            time.sleep(float(wk.get("echo_delay_s", 0.15)) + 0.45)
+            time.sleep(think_delay)
             if (first_audio["played"] == 0 and ctx["req"] == getattr(self, "_req_id", 0)
                     and not cancel.is_set() and not self.quiet):
                 first_audio["t"] = round((time.time() - t_heard) * 1000)
+                first_audio["played"] += 1
                 self._say_metric(wk["think_text"])
 
         threading.Thread(target=think_whisper, daemon=True).start()
@@ -494,6 +598,7 @@ class LiveEngine:
         rec["t_actionable"] = round((time.time() - t_heard) * 1000)
         rec["t_action"] = round((time.time() - t0) * 1000)
         self._metric(rec)
+        self.set_state("listen")
         return rec
 
     # 兼容旧字段
@@ -707,7 +812,13 @@ class MicLoop:
                             blocksize=self.FRAME, device=self.dev, callback=callback):
             try:
                 while True:
-                    time.sleep(0.2)
+                    if self.eng.take_hw_wake():
+                        self.awake = True
+                        self.awake_until = time.time() + float(self.eng.cfg["wake"]["followup_s"])
+                        self.eng.quiet = False
+                        self.eng.set_state("listen")
+                        print("[hw] 唤醒键：进入监听窗口", flush=True)
+                    time.sleep(0.1)
             except KeyboardInterrupt:
                 print("\n[live] 停止")
 

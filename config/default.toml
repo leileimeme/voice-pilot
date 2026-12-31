@@ -1,0 +1,85 @@
+# VoicePilot 默认配置（TOML）
+# 想改哪项就复制到 config/local.toml 里覆盖，不要直接改这个文件。
+# 启动时会一次性校验并打印最终生效值。
+
+[llm]
+# 主模型 / 备用模型（同时发请求，谁先出整句谁上）
+model = "glm-5.3-flash"
+fallback_model = "deepseek-v4.1-flash"
+# 两个模型对冲竞速（true=都发；false=只用主模型）
+race = true
+base_url = "https://xn--ai-xg4e312c.com/v1"
+# api_key 留空 = 自动从 ~/.workbuddy/models.json 取
+api_key = ""
+timeout_s = 15
+# 硬预算（秒）：到点必须开口；已出整句照播，没出就给兜底话术
+budget_s = 1.8
+# 多久没出字就补一句「让我想一下，请稍等」（秒）
+think_after_s = 0.8
+reasoning_effort = "none"
+max_tokens = 60
+temperature = 0.5
+# 连接失败/5xx 最多重试次数（只重试一次，且只对连接失败）
+retry_connect = 1
+
+[voice]
+rate = 3
+# 动态句合成引擎：sapi（默认，10ms）或 kokoro（真人感更强但 0.5-1.3s）
+# 建议保持 sapi，真人感靠固定短语预渲染 + 音色配置
+dynamic_engine = "sapi"
+# 预渲染固定短语的 TTS 音色（改这里后跑 python tts_prerender.py --force）
+fixed_voice = "zh-CN-XiaoxiaoNeural"
+fixed_rate = "+22%"
+
+[wake]
+words = [
+  "hey buddy", "heybuddy", "hey buddy", "嘿 buddy", "嘿巴迪", "嗨 buddy", "hey 巴迪",
+]
+followup_s = 25
+ack_text = "好的，收到。"
+think_text = "让我想一下，请稍等。"
+wake_reply = "我在。"
+silent_text = "好的，我安静。"
+echo_delay_s = 0.15
+budget_text = "这个我还没想好，你等会儿再问我。"
+
+[audio]
+# 普通说话：能量阈值（0.012 适合普通麦克风；噪音大调到 0.02-0.03）
+threshold = 0.012
+silence_s = 0.55
+min_speech_s = 0.25
+# 播完后的冷却时间（秒），避免把喇叭尾音当用户说话
+gate_tail_s = 0.35
+# 播放期间监听打断词：门槛更高，只看 1.6 秒内的短片段
+interrupt_threshold = 0.02
+interrupt_max_s = 1.6
+
+[ops]
+# 下载目录（固定，不允许模型/语音改路径）
+download_dir = ""
+# 单文件大小上限（MB）
+max_download_mb = 800
+# 允许的扩展名
+allowed_ext = [".mp4", ".mkv", ".webm", ".m4a", ".mp3"]
+# 中风险操作（下载）需要二次确认
+confirm_download = true
+# 确认有效期（秒）：问完后多少秒内说「确认/下载」才算
+confirm_window_s = 12
+# 搜索/打开的接口超时
+http_timeout_s = 12
+# 下载超时
+download_timeout_s = 60
+# 最多重试次数（网络类错误）
+retries = 1
+
+[esp32]
+# 可选硬件：有板子就填端口（如 "COM9"），没有就留空 -> 自动探测
+enabled = true
+port = "COM9"
+baud = 115200
+# 断线后是否自动重连
+reconnect = true
+
+[logging]
+metrics = "logs/metrics.jsonl"
+ops = "logs/ops.jsonl"

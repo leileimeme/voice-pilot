@@ -92,6 +92,22 @@ class Voice:
             self._enqueue(("pcm", (pcm, self.fast._sr, self.fast._ch)))
         return ms
 
+    # -- 评审建议的统一命名（speak_fixed / speak_dynamic） -------------------
+    def speak_fixed(self, text: str) -> float:
+        """只播预渲染的固定短语；没有就退回动态合成，保证不哑火。"""
+        with self._lock:
+            has = text in self._wavs
+        if not has:
+            self.load_wav(text)
+        return self.speak(text, prefer_wav=True)
+
+    def speak_dynamic(self, text: str) -> float:
+        """动态句：直接 SAPI 内存合成（10–20ms），不强求预渲染。"""
+        return self.speak(text, prefer_wav=False)
+
+    def is_busy(self) -> bool:
+        return self.busy()
+
     def play_pcm(self, pcm: bytes, sr: int, ch: int = 1) -> None:
         self._enqueue(("pcm", (pcm, sr, ch)))
 
