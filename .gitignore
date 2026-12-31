@@ -4,3 +4,12 @@ mcp/audit*.log
 asr/record.wav
 .venv/
 *.local
+models/
+transcripts.jsonl
+test/*.wav
+ms_*.json
+f_*.json
+k2*.html
+s1.json
+s2.json
+hf.json
