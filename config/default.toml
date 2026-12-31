@@ -14,9 +14,11 @@ base_url = "https://xn--ai-xg4e312c.com/v1"
 api_key = ""
 timeout_s = 15
 # 硬预算（秒）：到点必须开口；已出整句照播，没出整句就给兜底话术（不播半句）
-budget_s = 1.95
-# 多久没出字就补一句「让我想一下，请稍等」（秒）；模型没出字时是真的「在思考」
-think_after_s = 0.7
+budget_s = 3.5
+# 多久没出字就补一句「让我想一下，请稍等」（秒）；模型没出字时是真的「在思考」。
+# 语境自适应（说话中停顿过/句尾语气没收住/句子长）会自动多加 0.2-0.9s，上限 think_max_s
+think_after_s = 1.3
+think_max_s = 2.2
 reasoning_effort = "none"
 max_tokens = 60
 temperature = 0.5
@@ -37,7 +39,8 @@ words = [
   "hey buddy", "heybuddy", "hey buddy", "嘿 buddy", "嘿巴迪", "嗨 buddy", "hey 巴迪",
 ]
 followup_s = 25
-ack_text = "好的，收到。"
+# 不再用「好的，收到。」抢话：模型 1.3 秒内想好就直接答，超过才说 think_text
+ack_text = ""
 think_text = "让我想一下，请稍等。"
 wake_reply = "我在。"
 silent_text = "好的，我安静。"
@@ -47,13 +50,15 @@ budget_text = "这个问题我暂时没想好。"
 [audio]
 # 普通说话：能量阈值（0.012 适合普通麦克风；噪音大调到 0.02-0.03）
 threshold = 0.012
-silence_s = 0.55
+# 说完一句话后静音多久才算「说完了」（秒）。从 0.55 调大到 0.9：话中间停顿不会再被截断
+silence_s = 0.9
 min_speech_s = 0.25
 # 播完后的冷却时间（秒），避免把喇叭尾音当用户说话
-gate_tail_s = 0.35
-# 播放期间监听打断词：门槛更高，只看 1.6 秒内的短片段
-interrupt_threshold = 0.02
-interrupt_max_s = 1.6
+gate_tail_s = 0.45
+# 播放期间监听打断词：门槛更高、更短，只认明确的「安静/别说了」
+# （门槛调高避免把用户自己的说话/环境声当成打断）
+interrupt_threshold = 0.035
+interrupt_max_s = 1.2
 
 [ops]
 # 下载目录（固定，不允许模型/语音改路径）

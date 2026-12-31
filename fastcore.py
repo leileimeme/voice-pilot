@@ -34,10 +34,11 @@ APPS = {
     "文件资源管理器": ["explorer.exe"],
     "我的电脑": ["explorer.exe", "shell:MyComputerFolder"],
     "此电脑": ["explorer.exe", "shell:MyComputerFolder"],
+    "谷歌浏览器": ["chrome.exe"],
+    "googlechrome": ["chrome.exe"],
+    "chrome": ["chrome.exe"],
     "浏览器": ["msedge.exe"],
     "edge": ["msedge.exe"],
-    "谷歌浏览器": ["chrome.exe"],
-    "chrome": ["chrome.exe"],
     "设置": ["cmd.exe", "/c", "start", "ms-settings:"],
     "微信": ["cmd.exe", "/c", "start", "", "weixin://"],
     "任务视图": ["cmd.exe", "/c", "start", "taskmgr"],
@@ -96,6 +97,84 @@ def _norm(text: str) -> str:
     return re.sub(r"[\s，。,.!！?？、]", "", (text or "").lower())
 
 
+def _resolve_exe(exe: str) -> str:
+    """把 "chrome.exe" 解析成真实路径：PATH → App Paths 注册表 → 常见安装目录。
+    找不到就原样返回（交给系统报错，不瞎猜）。"""
+    import sys
+    exe = str(exe or "")
+    if not exe:
+        return exe
+    if os.path.isabs(exe) and os.path.exists(exe):
+        return exe
+    from shutil import which
+    hit = which(exe)
+    if hit:
+        return hit
+    # Windows 的「App Paths」注册表：软件自己登记的安装路径
+    try:
+        import winreg
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                k = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\" + exe)
+                pth = str(winreg.QueryValueEx(k, "")[0]).strip('"')
+                if os.path.exists(pth):
+                    return pth
+            except Exception:
+                continue
+    except Exception:
+        pass
+    # 常见安装目录（Edge / Chrome）
+    cands = [
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+    ]
+    for c in cands:
+        if c.lower().endswith(os.path.basename(exe).lower()) and os.path.exists(c):
+            return c
+    return exe
+
+
+# 桌面快捷方式目录（用户桌面 + 公共桌面）
+def _desktop_dirs() -> list:
+    from pathlib import Path
+    dirs = []
+    for p in (Path.home() / "Desktop", Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop"):
+        if p.exists():
+            dirs.append(p)
+    return dirs
+
+
+def list_desktop_apps() -> list:
+    """列出桌面上可见的软件名（快捷方式 .lnk / .url / .exe），去掉 .lnk 等后缀。"""
+    out = []
+    for d in _desktop_dirs():
+        try:
+            for f in sorted(d.iterdir()):
+                if f.suffix.lower() in (".lnk", ".url", ".exe") and not f.name.startswith("."):
+                    out.append(f.stem)
+        except Exception:
+            pass
+    # 去重保序
+    seen, uniq = set(), []
+    for n in out:
+        if n and n not in seen:
+            seen.add(n)
+            uniq.append(n)
+    return uniq
+
+
+def desktop_reply(names: list) -> str:
+    """把桌面软件名念成一句自然的话（<=60 字，超过就报数量+前几个）。"""
+    if not names:
+        return "桌面上没看到什么软件图标。"
+    if len(names) <= 6:
+        return "桌面上有：" + "、".join(names) + "。"
+    return f"桌面上有{len(names)}个软件，比如" + "、".join(names[:5]) + "这些。"
+
+
 def match(text: str) -> dict | None:
     """把一句话解析成本地动作；本地不懂就返回 None（交给大模型）。"""
     t = _norm(text)
@@ -136,20 +215,25 @@ def match(text: str) -> dict | None:
             site = "bilibili" if any(k in t for k in ("哔哩哔哩", "b站", "bilibili")) else "baidu"
             return {"kind": "search", "q": q, "site": site}
 
-    # 打开站点
-    for name, url in SITES.items():
-        if ("打开" in t or "去" in t or "上" in t) and name in t:
-            return {"kind": "open_url", "url": url, "name": name}
+    # 打开应用（必须排在「打开站点」之前：「打开谷歌浏览器」= 开 Chrome 程序，
+    # 不是开 google.com）。按名字长度从长到短匹配，避免「浏览器」抢走「谷歌浏览器」。
+    for name in sorted(APPS, key=len, reverse=True):
+        if name in t and ("打开" in t or "开" in t or "启动" in t or "运行" in t):
+            return {"kind": "open_app", "cmd": APPS[name], "name": name}
 
-    # 打开设置页
+    # 查看桌面上有哪些软件（读桌面快捷方式，播报名字）
+    if "桌面" in t and any(k in t for k in ("软件", "应用", "程序", "图标", "有哪些")):
+        return {"kind": "desktop_apps"}
+
+    # 打开设置页（也要排在站点前：「声音设置」不是网站）
     for name, uri in SETTINGS.items():
         if name in t and ("设置" in t or "打开" in t or "看" in t):
             return {"kind": "settings", "uri": uri, "name": name}
 
-    # 打开应用
-    for name, cmd in APPS.items():
-        if name in t and ("打开" in t or "开" in t or "启动" in t):
-            return {"kind": "open_app", "cmd": cmd, "name": name}
+    # 打开站点（「谷歌」这里只当网站 google.com；浏览器程序已被上面的应用规则抓走）
+    for name, url in SITES.items():
+        if ("打开" in t or "去" in t or "上" in t) and name in t:
+            return {"kind": "open_url", "url": url, "name": name}
 
     # 输入/写一句话到记事本
     m = re.search(r"(?:写|输入)(?:一句|个|一下)?(.{1,60})", text or "")
@@ -164,8 +248,11 @@ def run(action: dict) -> dict:
     t0 = time.time()
     try:
         if kind == "open_app":
-            cmd = action["cmd"]
-            subprocess.Popen(cmd if isinstance(cmd[0], str) and os.path.isabs(cmd[0]) else cmd, shell=False)
+            cmd = list(action["cmd"])
+            cmd[0] = _resolve_exe(cmd[0])
+            if not os.path.exists(cmd[0]) and not os.path.basename(cmd[0]).lower().endswith(".exe"):
+                cmd[0] = cmd[0] + ".exe"
+            subprocess.Popen(cmd, shell=False)
         elif kind in ("open_url", "settings"):
             url = action.get("url") or action.get("uri")
             webbrowser.open(url)
@@ -192,6 +279,10 @@ def run(action: dict) -> dict:
         elif kind == "write_note":
             subprocess.Popen(["notepad.exe"])
             time.sleep(0.6)
+        elif kind == "desktop_apps":
+            names = list_desktop_apps()
+            return {"ok": True, "kind": kind, "ms": round((time.time() - t0) * 1000),
+                    "apps": names, "count": len(names)}
         elif kind in ("mute", "sleep", "cancel"):
             pass
         else:
@@ -203,6 +294,8 @@ def run(action: dict) -> dict:
 
 def quick_reply(action: dict) -> str:
     kind = action.get("kind")
+    if kind == "desktop_apps":
+        return ""      # 由执行结果动态生成，见 desktop_reply
     return ACK.get(kind, ACK["unknown"])
 
 

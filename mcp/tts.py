@@ -77,6 +77,7 @@ def _sapi_worker() -> None:
 def _voice_worker() -> None:
     global _error, _voice
     v = _init_voice()
+    _voice = v
     if v is None:
         _error = "语音引擎不可用"
         _ready.set()
