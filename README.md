@@ -2,6 +2,8 @@
 
 说一句话，让 Windows 电脑自己动手。
 
+仓库：https://github.com/leileimeme/voice-pilot
+
 把「语音 → 看屏幕 → 操作鼠标键盘」做成一套可安装、可修改、可分享的开源组件：
 一个 Windows 上的电脑操控服务（MCP 服务）+ 一个给 Agent 用的技能包（Skill）。
 
@@ -19,7 +21,7 @@
 ## 快速开始
 
 ```bash
-git clone <your-repo> && cd voice-pilot
+git clone https://github.com/leileimeme/voice-pilot.git && cd voice-pilot
 pip install -r mcp/requirements.txt
 python mcp/server.py          # 启动 MCP 服务（stdio）
 ```
