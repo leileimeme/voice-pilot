@@ -282,6 +282,30 @@ def _clipboard_paste(text: str) -> None:
     hotkey(["ctrl", "v"])
 
 
+def _clipboard_get() -> str:
+    """读取当前剪贴板文本（用于读回页面/控件内容做校验）。"""
+    user32.OpenClipboard(0)
+    try:
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        h = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not h:
+            return ""
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        p = kernel32.GlobalLock(h)
+        if not p:
+            return ""
+        try:
+            return ctypes.wstring_at(p)
+        finally:
+            kernel32.GlobalUnlock(h)
+    finally:
+        user32.CloseClipboard()
+
+
 # ---------------------------------------------------------------------------
 # 截图
 # ---------------------------------------------------------------------------
