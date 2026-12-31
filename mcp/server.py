@@ -237,27 +237,18 @@ def hotkey(keys: list[str]) -> None:
 
 
 def type_text(text: str) -> None:
-    """输入文本：任意 Unicode 走剪贴板粘贴，纯 ASCII 走逐键输入。"""
+    """输入任意文本：逐字符走 SendInput 的 Unicode 通道（不受输入法/大小写/键盘布局影响）。"""
     if not _failsafe_ok():
         raise RuntimeError("fail-safe 已触发")
     if not text:
         return
-    if all(ord(c) < 128 for c in text):
-        for ch in text:
-            vk = user32.VkKeyScanW(ord(ch))
-            if vk == -1:
-                continue
-            shift = (vk >> 8) & 1
-            v = vk & 0xFF
-            if shift:
-                _send_input(_key_input(vk=0x10))
-            _send_input(_key_input(vk=v), _key_input(vk=v, flags=KEYEVENTF_KEYUP))
-            if shift:
-                _send_input(_key_input(vk=0x10, flags=KEYEVENTF_KEYUP))
-            time.sleep(0.012)
-        return
-    # 剪贴板路径：先存旧剪贴板，粘贴完恢复
-    _clipboard_paste(text)
+    # UTF-16 码元（含代理对，覆盖 BMP 之外的字符），每个码元一次 KEYEVENTF_UNICODE
+    data = text.encode("utf-16-le")
+    for i in range(0, len(data), 2):
+        code = data[i] | (data[i + 1] << 8)
+        _send_input(_key_input(scan=code, flags=KEYEVENTF_UNICODE),
+                    _key_input(scan=code, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP))
+        time.sleep(0.006)
 
 
 def _clipboard_paste(text: str) -> None:
