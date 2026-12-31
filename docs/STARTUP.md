@@ -37,3 +37,23 @@
 | 没反应 / 听不到 | `python voice_assistant.py --list` 看设备号，加 `--device 1` 指定麦克风；环境吵就把 `--threshold` 调到 0.02 |
 | 喇叭不出声 | `python mcp/tts.py "测试"` 单独测；仍没声查系统音量与默认输出设备 |
 | 只想看文件队列状态 | `python voice_assistant.py --status` |
+
+## 把 voice-pilot 接进 WorkBuddy（一次性的）
+
+WorkBuddy 里：设置 → MCP → 添加自定义 MCP 服务 → 粘贴（路径换成你电脑上的实际路径）：
+
+```json
+{
+  "mcpServers": {
+    "voice-pilot": {
+      "command": "C:/Users/你的用户名/.workbuddy/binaries/python/envs/default/Scripts/python.exe",
+      "args": ["C:/Users/你的用户名/voice-pilot/mcp/server.py"]
+    }
+  }
+}
+```
+
+再把 `voice-pilot/skill/SKILL.md` 复制到 `~/.workbuddy/skills/voicepilot/SKILL.md`（技能说明书，教 Agent 什么时候用哪个工具、怎么边做边说）。
+Claude Code：`~/.claude/mcp.json`，同样内容；技能放 `~/.claude/skills/voicepilot/SKILL.md`。
+
+> 本机当前：MCP 服务在 WorkBuddy 的会话里按需拉起，不用手动开；只要保证能在对话里用 `screenshot`/`speak` 这些工具，就说明接好了。
