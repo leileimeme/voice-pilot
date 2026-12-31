@@ -1,0 +1,5 @@
+# VoicePilot MCP 服务依赖（越少越好）
+pillow>=10.0
+# 可选：UI Automation 后端。默认不触发（部分机器上单次调用会阻塞数十秒），
+# 需要时再装，并在 find_elements 里显式传 backend="uia"。
+# uiautomation>=2.0
