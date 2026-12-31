@@ -3,3 +3,6 @@ pillow>=10.0
 # 可选：UI Automation 后端。默认不触发（部分机器上单次调用会阻塞数十秒），
 # 需要时再装，并在 find_elements 里显式传 backend="uia"。
 # uiautomation>=2.0
+
+# 喇叭（speak 工具）：Windows 自带 SAPI 中文语音，经 comtypes 调用
+comtypes>=1.4

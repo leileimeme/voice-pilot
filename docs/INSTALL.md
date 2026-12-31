@@ -47,7 +47,7 @@ python -c "import PIL; print(PIL.__version__)"
 - Cursor：Settings → MCP → Add Server
 - 通用格式同上
 
-保存后重启客户端，工具列表里应出现 `screenshot`、`click`、`type_text` 等 13 个工具。
+保存后重启客户端，工具列表里应出现 `screenshot`、`click`、`type_text`、`speak` 等 14 个工具。
 
 ## 5. 装 Skill 说明书
 
@@ -58,12 +58,14 @@ python -c "import PIL; print(PIL.__version__)"
 在对话里说：「截个屏看看现在屏幕上有什么」。
 Agent 应调用 `screenshot` 并描述画面。不通就按 `docs/SECURITY.md` 里的排错表查。
 
-## 7. 本地离线语音（v0.2，开发中）
+## 7. 本地离线语音 + 喇叭（v0.3）
 
 ```bash
-cd asr
-pip install funasr torch torchaudio
-python listen.py
+cd asr && pip install sherpa-onnx numpy sounddevice && cd ..
+pip install comtypes          # 喇叭用（Windows 自带中文语音，不联网）
+# 模型（一次）：见 asr/README.md 的魔搭下载命令
+python voice_assistant.py --list     # 看麦克风
+python voice_assistant.py            # 启动：听 + 说
 ```
 
-（先按下 `ENTER` 开始录音，说完再按 `ENTER`；识别结果写入剪贴板或直接交给 Agent。）
+日常使用：**双击 `start-voice.bat`**。它会用 WorkBuddy 自带的 Python 启动；想开机自启，把这个 bat 的快捷方式放进 `shell:startup` 文件夹即可。

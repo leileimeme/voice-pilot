@@ -478,7 +478,26 @@ TOOLS = [
                                                        "max_results": {"type": "integer", "default": 10},
                                                        "backend": {"type": "string", "enum": ["auto", "win32", "uia"], "default": "auto"}},
                      "required": ["name"]}},
+    {"name": "speak", "description": "用电脑喇叭念一句中文（离线 SAPI，不联网）。默认立即返回不阻塞；wait=true 等念完。说『收到/我现在去做/完成了』这类过程播报时用。",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"},
+                                                       "rate": {"type": "integer", "default": 2, "description": "语速 -10..10，默认 2"},
+                                                       "wait": {"type": "boolean", "default": False}},
+                     "required": ["text"]}},
 ]
+
+
+# ---------------------------------------------------------------------------
+# 喇叭（惰性加载同目录 tts.py）
+# ---------------------------------------------------------------------------
+_tts_mod = None
+
+
+def _speak(text: str, rate: int = 2, wait: bool = False) -> dict:
+    global _tts_mod
+    if _tts_mod is None:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import tts as _tts_mod  # type: ignore
+    return _tts_mod.say(text, rate=rate, wait=wait)
 
 
 def dispatch(name: str, args: dict) -> str:
@@ -518,6 +537,8 @@ def dispatch(name: str, args: dict) -> str:
         if name == "find_elements":
             return json.dumps(find_elements(args["name"], args.get("control_type"), args.get("max_results", 10),
                                             args.get("backend", "auto")), ensure_ascii=False)
+        if name == "speak":
+            return json.dumps(_speak(args["text"], args.get("rate", 2), args.get("wait", False)), ensure_ascii=False)
         return json.dumps({"error": f"未知工具: {name}"}, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"error": str(e), "trace": traceback.format_exc()[-500:]}, ensure_ascii=False)
