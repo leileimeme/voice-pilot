@@ -179,6 +179,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
                 if meta["first_ms"] is None:
                     meta["first_ms"] = round((time.time() - t_start) * 1000)
                     state["first"] = True
+                    state["first_ms"] = meta["first_ms"]
                     for p in (peers or []):
                         if p is not state:
                             p["cancel"].set()
@@ -186,19 +187,27 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
                 full += piece
                 state["buf"] = full
                 while True:
-                    m = re.search(r"[。！？!?\n]", buf)
-                    if not m:
+                    m = re.search(r"[。！？!?，,；;\n]", buf)
+                    cut = None
+                    if m and (m.end() >= 4 or len(buf) >= 14):
+                        cut = m.end()
+                    elif len(buf) >= 14:
+                        cut = 14
+                    if cut is None:
                         break
-                    sent, buf = buf[:m.end()], buf[m.end():]
-                    if sent.strip():
+                    sent, buf = buf[:cut], buf[cut:]
+                    sent = sent.strip().rstrip("，,；;")
+                    if len(sent) >= 2:
                         meta["sentences"] += 1
                         state["first"] = True
-                        on_sentence(sent.strip())
-        # 尾巴（没标点的剩余）：只有没被中止才补播，避免播半句
-        if buf.strip() and meta["aborted"] is None and not (cancel is not None and cancel.is_set()):
-            meta["sentences"] += 1
-            state["first"] = True
-            on_sentence(buf.strip())
+                        on_sentence(sent)
+        # 尾巴（没标点的剩余）：没被用户取消就播；
+        # 预算到点时也播（宁可说半句，也别一声不吭），除非已经全空
+        if buf.strip() and not (cancel is not None and cancel.is_set()):
+            if meta["aborted"] in (None, "budget") and len(buf.strip()) >= 2:
+                meta["sentences"] += 1
+                state["first"] = True
+                on_sentence(buf.strip())
     except Exception as e:
         meta["error"] = str(e)[:120]
     finally:
@@ -206,6 +215,14 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
             conn.close()
         except Exception:
             pass
+        # 兜底：如果预算到点时已收到一些字但还没攒成句（没标点），把已有内容作为尾句播出去
+        tail = buf.strip()
+        if tail and len(tail) >= 2 and not (cancel is not None and cancel.is_set()):
+            if meta["aborted"] in (None, "budget") and not state.get("_tail_done"):
+                state["_tail_done"] = True
+                meta["sentences"] += 1
+                state["first"] = True
+                on_sentence(tail)
     meta["ms"] = round((time.time() - t_start) * 1000)
     meta["full"] = full
     state["meta"] = meta
@@ -417,15 +434,23 @@ class LiveEngine:
                              name="vp-llm-" + m).start()
 
         winner = None
-        # 等「先说出一个整句」：只有整句进入播报才算赢（半句不算）
+        # 等「先说出一个整句」才算赢；只出字还没成句的，多给 0.25s 攒一下
+        first_char_at = None
         while True:
             with lock:
                 winner = win["state"]
             if winner is not None:
                 break
-            if any(st["meta"] is not None for st in states):
-                break
-            if cancel.is_set() or time.time() >= deadline:
+            if not cancel.is_set():
+                ch = next((st for st in states if st.get("first")), None)
+                if ch is not None:
+                    now = time.time()
+                    if first_char_at is None:
+                        first_char_at = now
+                    elif now - first_char_at > 0.25:
+                        winner = ch          # 不整句也先播
+                        break
+            if any(st["meta"] is not None for st in states) or cancel.is_set() or time.time() >= deadline:
                 break
             time.sleep(0.01)
         # 赢家一定是回调过的那个；如果只是某条流结束了（没出整句），交给下面兜底
@@ -433,8 +458,16 @@ class LiveEngine:
         if winner is None:
             rec["path"] = "llm-empty"
             rec["aborted"] = "budget" if time.time() >= deadline else "cancel"
+            # 到预算还没整句：有任何已到的部分就先播它，别让用户干等
+            partial = next((st.get("buf") or "" for st in states
+                            if (st.get("buf") or "").strip()), "").strip()
             if not self.quiet and not cancel.is_set() and ctx["req"] == getattr(self, "_req_id", 0):
-                self._say_metric(wk.get("budget_text", "这个我还没想好。"))
+                if partial and len(partial) >= 2:
+                    first_audio["played"] = 1
+                    first_audio["t"] = round((time.time() - t_heard) * 1000)
+                    self._say_metric(partial[:14])
+                else:
+                    self._say_metric(wk.get("budget_text", "这个我还没想好。"))
             rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
             rec["t_actionable"] = round((time.time() - t_heard) * 1000)
             rec["t_action"] = round((time.time() - t0) * 1000)
@@ -442,8 +475,18 @@ class LiveEngine:
             return rec
 
         meta = winner["meta"] or {}
+        # 预算到点时 winner 可能还没结束：把它已收到的部分强制播一句（不让用户干等）
+        if not winner.get("meta"):
+            pending = next((st.get("buf") or "" for st in states
+                            if st.get("buf") and not st.get("_tail_done")), "").strip()
+            if pending and len(pending) >= 2 and not cancel.is_set():
+                winner["_tail_done"] = True
+                on_sentence(pending[:16])
+                first_audio["played"] = max(first_audio["played"], 1)
+            meta = {"model": meta.get("model") or next((m for m, st in zip(models, states) if st is winner), None),
+                    "first_ms": winner.get("first_ms"), "aborted": "budget"}
         rec["model"] = meta.get("model") or next((m for m, st in zip(models, states) if st is winner), None)
-        rec["first_ms"] = meta.get("first_ms")
+        rec["first_ms"] = meta.get("first_ms") or winner.get("first_ms")
         rec["path"] = "llm"
         rec["sentences_played"] = first_audio["played"]
         rec["reply"] = (winner.get("buf") or meta.get("full") or "")[:200]

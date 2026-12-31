@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 NAT_DIR = ROOT / "tts_cache" / "natural"
 VOICE = "zh-CN-XiaoxiaoNeural"
-RATE = "+8%"
+RATE = "+22%"
 
 # 所有会「张口就说」的固定短语（来自 config / fastcore / voice_ops）
 PHRASES = [
