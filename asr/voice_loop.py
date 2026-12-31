@@ -112,13 +112,16 @@ def main() -> None:
                 speech_frames = 0
                 audio = np.concatenate(buf)
                 buf = []
+                text = ""
                 if len(audio) / SAMPLE_RATE > 0.25:
-                    text = transcribe(audio)
-                    if text:
-                        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "text": text}
-                        with open(OUT, "a", encoding="utf-8") as f:
-                            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        print(f"\n📝 {text}", flush=True)
+                    text = transcribe(audio).strip("。.，,!！?？ ")
+                    if len(text) < 2:
+                        text = ""
+                if text:
+                    rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "text": text}
+                    with open(OUT, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    print(f"\n📝 {text}", flush=True)
                 silence_frames = 0
 
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
