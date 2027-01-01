@@ -32,6 +32,16 @@ from PIL import ImageGrab
 # ---------------------------------------------------------------------------
 # Win32 基础
 # ---------------------------------------------------------------------------
+# 必须在任何窗口/屏幕调用之前声明：否则截图、UIA、GetWindowRect 给物理像素(1920x1080)，
+# SetCursorPos 收逻辑像素(1536x864)，点 (1511,886) 会被夹到 863 —— 点空。实测过。
+try:
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+except Exception:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 
@@ -131,10 +141,19 @@ def _failsafe_ok() -> bool:
 # ---------------------------------------------------------------------------
 # 鼠标
 # ---------------------------------------------------------------------------
+def _check_xy(x: int, y: int) -> tuple[int, int]:
+    """坐标越界就报错，别静默夹到边缘点空（以前 (1511,886) 会被夹成 863 还不知道）。"""
+    w, h = get_screen_size()
+    if not (0 <= x < w and 0 <= y < h):
+        raise ValueError(f"坐标 ({x},{y}) 超出屏幕范围 {w}x{h}，先看清单/截图再点")
+    return int(x), int(y)
+
+
 def move_smooth(x: int, y: int, duration_ms: int = 300) -> tuple[int, int]:
     """带缓动的平滑移动，模拟真人轨迹。"""
     if not _failsafe_ok():
         raise RuntimeError("fail-safe 已触发：鼠标在屏幕左上角。请先把鼠标移开。")
+    x, y = _check_xy(x, y)
     x0, y0 = get_cursor_pos()
     x0 = max(0, min(x0, get_screen_size()[0] - 1))
     y0 = max(0, min(y0, get_screen_size()[1] - 1))
@@ -346,8 +365,26 @@ def list_windows() -> list[dict]:
 
 
 def activate_window(hwnd: int) -> None:
-    user32.ShowWindow(hwnd, 5)  # SW_RESTORE
-    user32.SetForegroundWindow(hwnd)
+    # 最小化的窗口被挪到 -25600 的虚拟屏：SW_RESTORE(9) 才会真正拉回来（实测 ShowWindow(5) 不动）
+    r = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    if r.left < -10000 or r.top < -10000:
+        user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+        time.sleep(0.2)
+        r2 = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r2))
+        if r2.left > -10000 and r2.right - r2.left > 300:
+            pass
+        else:
+            w = r2.right - r2.left if r2.right - r2.left > 400 else 1000
+            h = r2.bottom - r2.top if r2.bottom - r2.top > 300 else 820
+            user32.SetWindowPos(hwnd, 0, 40, 40, w, h, 0x0040 | 0x0004)  # SWP_SHOWWINDOW|NOZORDER
+    else:
+        user32.ShowWindow(hwnd, 5)   # SW_RESTORE
+    try:
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
     time.sleep(0.15)
 
 
@@ -386,17 +423,22 @@ def read_window_text(hwnd: int, max_items: int = 40) -> dict:
         return True
 
     user32.EnumChildWindows(hwnd, _cb, 0)
-    if items:
-        return {"ok": True, "title": title, "source": "win32", "items": items[:max_items]}
+    # Win32 子控件常常只返回一个「Chrome Legacy Window」占位名（网易云/Electron/CEF 都是）：
+    # 这种不算读到内容，继续走 UIA 深挖（真正的文本在 UIA 树里）
+    _placeholder = {"chrome legacy window", "internet explorer_server", "directuihwnd"}
+    real = [it for it in items if (it.get("name") or "").strip().lower() not in _placeholder]
+    if len(real) >= 2:
+        return {"ok": True, "title": title, "source": "win32", "items": real[:max_items]}
+    items = real
 
-    # 2) UIA 浅层遍历（微信会话列表在这里）
+    # 2) UIA 遍历（微信会话列表、网易云/CEF 页面文字都在这里）
     try:
         import uiautomation as auto  # 可选依赖
         auto.SetGlobalSearchTimeout(0.8)
         win = auto.ControlFromHandle(hwnd)
         if win is not None:
             def _walk(c, d=0):
-                if d > 10 or len(items) >= max_items:
+                if d > 12 or len(items) >= max_items:
                     return
                 try:
                     ch = c.GetChildren()
@@ -409,7 +451,7 @@ def read_window_text(hwnd: int, max_items: int = 40) -> dict:
                         r = x.BoundingRectangle
                     except Exception:
                         continue
-                    if nm and len(nm) <= 60:
+                    if nm and len(nm) <= 80:
                         items.append({"name": nm, "source": "uia", "type": ct,
                                       "rect": [int(r.left), int(r.top), int(r.right - r.left),
                                                int(r.bottom - r.top)]})
@@ -501,6 +543,170 @@ def _window_title(hwnd: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 控件清单（借鉴 Codex：先读 UIA 控件树，拿「编号 + 名字 + 坐标」再点，
+# 不靠截图猜像素。只读「可见、有名字、在屏内」的控件，编号 1..N 稳定可点。）
+# ---------------------------------------------------------------------------
+_REF_LOCK = threading.Lock()
+_REFS: dict[str, dict] = {}  # "1" -> {name, type, x, y, where}; 最近一次 look_window 的结果
+
+_CLICKABLE = {
+    "ButtonControl", "MenuItemControl", "ListItemControl", "TabItemControl", "EditControl",
+    "TreeItemControl", "HyperlinkControl", "CheckBoxControl", "RadioButtonControl",
+    "ComboBoxControl", "SplitButtonControl", "TextControl", "DocumentControl",
+    "ImageControl", "HeaderItemControl", "DataItemControl", "TreeControl", "SliderControl",
+}
+_REF_SKIP_NAMES = {"系统", "最小化", "最大化", "还原", "关闭", "恢复"}
+
+
+def _uia_walk(win, max_nodes: int = 300, max_depth: int = 12, deadline: float | None = None) -> list[dict]:
+    """遍历 UIA 树，返回 [{name, type, rect}]。
+
+    只收：名字非空、矩形非空且面积>0、中心点在屏内。带时间预算：微信这类大窗口
+    节点多，超时就返回已拿到的，不卡死。
+    """
+    sw, sh = get_screen_size()
+    out: list[dict] = []
+    nodes = 0
+
+    def walk(c, d=0):
+        nonlocal nodes
+        if d > max_depth or nodes >= max_nodes:
+            return
+        if deadline is not None and time.time() > deadline:
+            return
+        try:
+            ch = c.GetChildren()
+        except Exception:
+            return
+        for x in ch:
+            nodes += 1
+            if nodes >= max_nodes:
+                break
+            try:
+                nm = (x.Name or "").strip()
+                ct = x.ControlTypeName or ""
+                r = x.BoundingRectangle
+            except Exception:
+                continue
+            if not nm or len(nm) > 60:
+                walk(x, d + 1)
+                continue
+            w = int(r.right - r.left)
+            h = int(r.bottom - r.top)
+            if w <= 0 or h <= 0:
+                walk(x, d + 1)
+                continue
+            cx, cy = int((r.left + r.right) // 2), int((r.top + r.bottom) // 2)
+            if not (0 <= cx < sw and 0 <= cy < sh):
+                walk(x, d + 1)
+                continue
+            out.append({"name": nm, "type": ct,
+                        "rect": [int(r.left), int(r.top), w, h]})
+            walk(x, d + 1)
+
+    try:
+        walk(win)
+    except Exception:
+        pass
+    return out
+
+
+def _ref_where(rect: list[int], win_rect: list[int] | None) -> str:
+    """相对窗口的大致方位（上/中/下 + 左/中/右），给模型 / 人看。"""
+    if not win_rect:
+        return ""
+    wx, wy, ww, wh = win_rect
+    if ww <= 0 or wh <= 0:
+        return ""
+    cx = rect[0] + rect[2] / 2
+    cy = rect[1] + rect[3] / 2
+    row = "上" if cy < wy + wh / 3 else ("下" if cy > wy + wh * 2 / 3 else "中")
+    col = "左" if cx < wx + ww / 3 else ("右" if cx > wx + ww * 2 / 3 else "中")
+    return f"{row}{col}区"
+
+
+def look_window_by_hwnd(hwnd: int, max_items: int = 40) -> dict:
+    """看一个窗口「有哪些控件、各自在哪」——不截图、不调云端视觉模型。
+
+    返回 {ok, window, items:[{ref,name,type,x,y,rect,where}], text: 人话清单}
+    同时把 ref→坐标 存起来，click(ref="3") 就直接点第 3 个。
+    """
+    ws = list_windows()
+    w = next((x for x in ws if x["hwnd"] == hwnd), None)
+    if w is None:
+        return {"ok": False, "error": "窗口不在了", "items": [], "text": ""}
+    # 最小化的（rect 在 -32000）先还原再读，不然控件全在屏外读不到
+    if (w.get("rect") or [0, 0])[0] <= -10000:
+        activate_window(hwnd)
+        time.sleep(0.35)
+        w = next((x for x in list_windows() if x["hwnd"] == hwnd), w)
+    win_rect = w.get("rect") or [0, 0]
+
+    try:
+        import uiautomation as auto
+    except ImportError:
+        return {"ok": False, "error": "未安装 uiautomation（pip install uiautomation）", "items": [], "text": ""}
+    auto.SetGlobalSearchTimeout(0.6)
+    try:
+        ctrl = auto.ControlFromHandle(hwnd)
+    except Exception as e:
+        return {"ok": False, "error": f"读控件树失败: {str(e)[:80]}", "items": [], "text": ""}
+    raw = _uia_walk(ctrl, deadline=time.time() + 1.8)
+
+    items, seen = [], set()
+    for it in raw:
+        nm, ct = it["name"], it["type"]
+        if nm in _REF_SKIP_NAMES and ct in ("MenuBarControl", "MenuItemControl", "TitleBarControl"):
+            continue
+        if ct not in _CLICKABLE and not nm:
+            continue
+        key = (ct, nm)
+        if key in seen:
+            continue
+        seen.add(key)
+        r = it["rect"]
+        cx, cy = r[0] + r[2] // 2, r[1] + r[3] // 2
+        items.append({"ref": len(items) + 1, "name": nm, "type": ct,
+                      "x": cx, "y": cy, "rect": r, "where": _ref_where(r, win_rect)})
+        if len(items) >= max_items:
+            break
+
+    with _REF_LOCK:
+        global _REFS
+        _REFS = {str(it["ref"]): it for it in items}
+
+    lines = [f"窗口「{_window_title(hwnd)}」里这些控件可以点（编号→名字→位置）："]
+    for it in items:
+        t = it["type"].replace("Control", "")
+        lines.append(f"[{it['ref']}] {it['name']}（{t}，{it['where']}，{it['x']},{it['y']}）")
+    return {"ok": True, "window": _window_title(hwnd), "count": len(items),
+            "items": items, "text": "\n".join(lines) if items else "这个窗口没读到可点的控件"}
+
+
+def look_window(window: str = "", max_items: int = 40) -> dict:
+    """按标题关键词找窗口，再看控件清单（供 MCP 直接调用）。"""
+    if not window:
+        return {"ok": False, "error": "先说要哪个窗口（window 传软件名）", "items": [], "text": ""}
+    ws = list_windows()
+    cands = [w for w in ws if window.lower() in (w.get("title") or "").lower()]
+    if not cands:
+        return {"ok": False, "error": f"没找到标题含「{window}」的窗口", "items": [], "text": ""}
+    on = [w for w in cands if (w.get("rect") or [0, 0])[0] > -10000]
+    w = (on or cands)[0]
+    return look_window_by_hwnd(w["hwnd"], max_items=max_items)
+
+
+def ref_center(ref) -> dict:
+    """取 look_window 编号对应的屏幕中心 (x,y)。"""
+    key = str(ref).strip()
+    with _REF_LOCK:
+        it = _REFS.get(key)
+    if not it:
+        return {"ok": False, "error": f"没有编号 {key}，先 look_window 拿清单"}
+    return {"ok": True, "x": it["x"], "y": it["y"], "name": it["name"], "type": it["type"]}
+
+
+# ---------------------------------------------------------------------------
 # MCP 工具定义
 # ---------------------------------------------------------------------------
 TOOLS = [
@@ -516,11 +722,16 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"},
                                                        "duration_ms": {"type": "integer", "default": 300}},
                      "required": ["x", "y"]}},
-    {"name": "click", "description": "在 (x,y) 单击/双击/右键。",
+    {"name": "look_window", "description": "看一个窗口里有哪些控件（按钮/输入框/文字）、各自屏幕坐标；不截图、不调视觉模型。返回编号 ref，click(ref=编号) 就能点中。",
+     "inputSchema": {"type": "object", "properties": {"window": {"type": "string", "description": "窗口标题关键词，如 微信、记事本"},
+                                                       "max_items": {"type": "integer", "default": 40}},
+                     "required": ["window"]}},
+    {"name": "click", "description": "在 (x,y) 单击/双击/右键；也可以传 ref（look_window 的编号）直接点那个控件。",
      "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"},
+                                                       "ref": {"type": "string", "description": "look_window 返回的编号，如 '3'"},
                                                        "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                                                        "clicks": {"type": "integer", "default": 1}},
-                     "required": ["x", "y"]}},
+                     "required": []}},
     {"name": "drag", "description": "从 (x1,y1) 拖到 (x2,y2)。",
      "inputSchema": {"type": "object", "properties": {"x1": {"type": "integer"}, "y1": {"type": "integer"},
                                                        "x2": {"type": "integer"}, "y2": {"type": "integer"},
@@ -582,7 +793,17 @@ def dispatch(name: str, args: dict) -> str:
             return json.dumps({"width": w, "height": h, "cursor": list(get_cursor_pos()), "safe": _failsafe_ok()}, ensure_ascii=False)
         if name == "move_mouse":
             return json.dumps({"cursor": list(move_smooth(args["x"], args["y"], args.get("duration_ms", 300)))}, ensure_ascii=False)
+        if name == "look_window":
+            return json.dumps(look_window(str(args.get("window") or ""), int(args.get("max_items", 40))), ensure_ascii=False)
         if name == "click":
+            ref = args.get("ref")
+            if ref not in (None, ""):
+                rc = ref_center(ref)
+                if not rc.get("ok"):
+                    return json.dumps({"error": rc.get("error")}, ensure_ascii=False)
+                mouse_click(rc["x"], rc["y"], args.get("button", "left"), args.get("clicks", 1))
+                return json.dumps({"ok": True, "ref": str(ref), "name": rc.get("name"),
+                                   "at": [rc["x"], rc["y"]]}, ensure_ascii=False)
             mouse_click(args["x"], args["y"], args.get("button", "left"), args.get("clicks", 1))
             return json.dumps({"ok": True, "at": [args["x"], args["y"]]}, ensure_ascii=False)
         if name == "drag":

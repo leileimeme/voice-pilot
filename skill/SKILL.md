@@ -22,8 +22,9 @@ description: 用一句话让 Windows 电脑自己动手。通过 VoicePilot MCP 
 | 看某个区域 | `screenshot_region` | 传 x,y,w,h，省 token |
 | 屏幕多大、鼠标在哪 | `get_screen_info` | 分辨率 + 光标 + 急停状态 |
 | 找按钮/输入框 | `find_elements` | 先毫秒级查前台窗口控件；找不到再截图看 |
+| **看窗口控件清单** | `look_window` | **优先用它**：UIA 枚举窗口里的按钮/输入框/文字，返回编号 + 名字 + 坐标；不截图、不调视觉模型 |
 | 移动鼠标 | `move_mouse` | **平滑带缓动**，像真人，不要一步跳过去 |
-| 点击 | `click` | 支持 left/right/middle、单击/双击；会先平滑移过去 |
+| 点击 | `click` | 传 `ref=编号` 点 `look_window` 里的控件（最准）；也可传 x,y；支持 left/right/middle、单击/双击 |
 | 拖拽 | `drag` | 起点→终点，带中间帧 |
 | 滚动 | `scroll` | 正数向上、负数向下 |
 | 输入文字 | `type_text` | **中文自动走剪贴板粘贴**，英文逐键输入 |
@@ -35,15 +36,17 @@ description: 用一句话让 Windows 电脑自己动手。通过 VoicePilot MCP 
 
 ## 标准工作流
 
-1. **先看**：`get_screen_info` → `screenshot`（或 `find_elements` 直接拿坐标）
-2. **再定位**：坐标优先来自 `find_elements` 的 rect；拿不到才用视觉读图估坐标
+1. **先看**：`look_window` 拿控件清单（编号+名字+坐标）；读不到再用 `get_screen_info` → `screenshot`
+2. **再定位**：用清单里的编号（`click(ref=编号)`）最准；没有编号才用 x,y
 3. **动手**：`click` / `type_text` / `hotkey`
-4. **验证**：动作后等 0.3–1s，再 `screenshot` 或 `find_elements` 确认结果，别盲点下一步
+4. **验证**：动作后等 0.3–1s，再 `look_window` 或 `screenshot` 确认结果，别盲点下一步
 5. **收尾**：回报做了什么、结果如何
 
 ## 坐标与 DPI 注意
 
+- 服务启动时已声明 DPI 感知：屏幕按物理像素算（这台机器 1920×1080），`screenshot` / `look_window` / `click` 用同一套坐标。
 - `screenshot` 返回的 `width/height` 是**原始像素**；如果图片被缩小过，坐标要按比例换回原始像素再传给 `click`。
+- 越界坐标（不在屏幕范围内）会直接报错，不会被静默夹到边缘。
 - 多屏时 `ImageGrab(all_screens=True)` 的坐标系可能含负值；优先用 `get_screen_info` 的宽高与 `list_windows` 的 rect 校准。
 
 ## 安全规则（必须遵守）

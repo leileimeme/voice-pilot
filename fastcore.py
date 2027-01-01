@@ -296,9 +296,16 @@ TOOL_SCHEMA = [
         "name": "type_text", "description": "在当前输入框/窗口里输入一段文字（支持中文）",
         "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}},
     {"type": "function", "function": {
-        "name": "click", "description": "在屏幕坐标 (x,y) 点击鼠标左键",
-        "parameters": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
-                       "required": ["x", "y"]}}},
+        "name": "look_window", "description": "看某个窗口里有哪些控件（按钮/输入框/列表项）和屏幕坐标，返回带编号的清单。要点某个控件前先调它，再用 click(ref=编号) 点；比截图快、不花视觉模型",
+        "parameters": {"type": "object", "properties": {
+            "window": {"type": "string", "description": "窗口标题关键词，如 微信、记事本、网易云音乐"},
+            "max_items": {"type": "integer", "description": "最多返回几个控件，默认 30"}},
+            "required": ["window"]}}},
+    {"type": "function", "function": {
+        "name": "click", "description": "点击鼠标左键：优先用 look_window 返回的编号 ref；没有编号才用屏幕坐标 (x,y)",
+        "parameters": {"type": "object", "properties": {
+            "ref": {"type": "string", "description": "look_window 清单里的编号，如 '3'"},
+            "x": {"type": "integer"}, "y": {"type": "integer"}}}}},
     {"type": "function", "function": {
         "name": "list_windows", "description": "列出当前打开的窗口（标题和位置）",
         "parameters": {"type": "object", "properties": {}}}},
@@ -394,18 +401,90 @@ def vision_ask(cfg: dict | None, image_b64: str, question: str, max_tokens: int 
         return {"ok": False, "error": str(e)[:160]}
 
 
-def _find_window(title_kw: str = "") -> dict | None:
-    """按标题关键词找可见窗口。"""
+# 软件名 → 进程名关键词：有些窗口的标题不是软件名（网易云音乐窗口标题是「歌名 - 歌手」，
+# 微信最小化时窗口被挪到屏幕外 -25600，只按标题找一律「没找到窗口」→ 后续步骤全废）
+_WIN_ALIASES = {
+    "网易云音乐": ("cloudmusic", "orpheusbrowserhost"),
+    "网易云": ("cloudmusic",),
+    "微信": ("weixin", "wechat"),
+    "谷歌浏览器": ("chrome",),
+    "chrome": ("chrome",),
+    "浏览器": ("msedge", "chrome", "firefox"),
+    "edge": ("msedge",),
+    "记事本": ("notepad",),
+    "qq": ("qq.exe",),
+    "钉钉": ("dingtalk",),
+    "哔哩哔哩": ("bilibili",),
+}
+
+
+def _pid_name(pid: int) -> str:
     try:
-        mod = _mcp_import()
-        for w in mod.list_windows():
-            t = (w.get("title") or "")
-            if title_kw and title_kw.lower() in t.lower():
-                return w
-        if not title_kw:
-            return None
+        import psutil
+        return (psutil.Process(pid).name() or "").lower()
     except Exception:
+        return ""
+
+
+def _top_windows() -> list[dict]:
+    """所有顶层窗口 + 所属进程名（按进程名找「标题不是软件名」的窗口用）。"""
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+    u = _ct.windll.user32
+    out: list[dict] = []
+
+    @_ct.WINFUNCTYPE(_ct.c_bool, _wt.HWND, _wt.LPARAM)
+    def _cb(h, _):
+        try:
+            ln = u.GetWindowTextLengthW(h)
+            buf = _ct.create_unicode_buffer(ln + 1)
+            u.GetWindowTextW(h, buf, ln + 1)
+            rc = _wt.RECT()
+            u.GetWindowRect(h, _ct.byref(rc))
+            pid = _wt.DWORD()
+            u.GetWindowThreadProcessId(h, _ct.byref(pid))
+            out.append({"hwnd": int(h), "title": buf.value, "pid": int(pid.value),
+                        "rect": [int(rc.left), int(rc.top), int(rc.right - rc.left), int(rc.bottom - rc.top)],
+                        "visible": bool(u.IsWindowVisible(h)), "proc": _pid_name(pid.value)})
+        except Exception:
+            pass
+        return True
+
+    u.EnumWindows(_cb, 0)
+    return out
+
+
+def _onscreen(w: dict) -> bool:
+    r = w.get("rect") or [0, 0, 0, 0]
+    return bool(w.get("visible")) and r[2] >= 200 and r[0] > -30000
+
+
+def _win_brief(w: dict) -> dict:
+    return {"hwnd": w["hwnd"], "title": w.get("title") or "", "rect": w.get("rect") or [0, 0, 0, 0]}
+
+
+def _find_window(title_kw: str = "") -> dict | None:
+    """找窗口：先按标题关键字；找不到再按进程名别名（网易云/微信这类标题里没软件名的）。"""
+    if not title_kw:
         return None
+    kw = title_kw.lower()
+    try:
+        ws = _top_windows()
+    except Exception:
+        ws = []
+    cand = [w for w in ws if kw in (w.get("title") or "").lower()]
+    if cand:
+        cand.sort(key=lambda w: 0 if _onscreen(w) else 1)
+        return _win_brief(cand[0])
+    procs = _WIN_ALIASES.get(kw) or ()
+    if procs:
+        # 最小化时好多窗口被挪到屏幕外（rect 变成 -25600 或只有 159x27 的标题条）：
+        # 这类也要认出来，交给调用方 activate_window 还原
+        cand = [w for w in ws if any(p in (w.get("proc") or "") for p in procs)
+                and w.get("visible") and (w.get("rect") or [0, 0, 0, 0])[2] >= 80]
+        if cand:
+            cand.sort(key=lambda w: (0 if _onscreen(w) else 1, -(w["rect"][2] * w["rect"][3])))
+            return _win_brief(cand[0])
     return None
 
 
@@ -480,8 +559,29 @@ def read_window_uia(window: str = "") -> dict:
         return {"ok": False, "error": str(e)[:160]}
 
 
+def look_window(window: str = "", max_items: int = 30) -> dict:
+    """看窗口控件清单（编号+名字+坐标）：先找窗口再让 UIA 枚举，不截图、不调视觉模型。
+
+    和 read_window_text 的区别：那个只返回文字名（用来「看内容」）；
+    这个返回**可点的编号 + 屏幕坐标**，用来「看有什么能按、按哪个」。
+    """
+    try:
+        mod = _mcp_import()
+        w = _find_window(window) if window else None
+        if w is None:
+            return {"ok": False, "error": f"没找到「{window}」窗口", "items": [], "text": ""}
+        # 用了进程名别名找到的窗口，标题里可能没软件名（网易云「歌名 - 歌手」），
+        # 所以这里直接把 hwnd 传给 server 版本，不走标题匹配
+        r = mod.look_window_by_hwnd(w["hwnd"], max_items=max_items)
+        r["tool"] = "look_window"
+        r["window"] = window
+        return r
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160], "items": [], "text": ""}
+
+
 # 哪些工具「只读、不该被 promise_action 当动作」——不发命令，仅信息
-READ_ONLY_TOOLS = ("desktop_apps", "list_windows", "read_screen", "read_window_text")
+READ_ONLY_TOOLS = ("desktop_apps", "list_windows", "read_screen", "read_window_text", "look_window")
 
 
 def tool_action(call_name: str, args: dict):
@@ -708,7 +808,24 @@ def run_tool(name: str, args: dict, cfg: dict | None = None) -> dict:
             _settle_after_open()
             _mcp_import().type_text(str(a.get("text", "")))
             return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
+        if name == "look_window":
+            r = look_window(str(a.get("window") or ""), int(a.get("max_items", 30) or 30))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
         if name == "click":
+            mod = _mcp_import()
+            ref = a.get("ref")
+            if ref not in (None, ""):
+                rc = mod.ref_center(ref)
+                if not rc.get("ok"):
+                    return {"ok": False, "tool": name, "error": rc.get("error")}
+                x, y = rc["x"], rc["y"]
+                _settle_after_open()
+                mod.mouse_click(x, y, "left", 1)
+                return {"ok": True, "tool": name, "ref": str(ref), "name": rc.get("name"),
+                        "at": [x, y], "ms": round((time.time() - t0) * 1000)}
+            _settle_after_open()
             _mcp_import().mouse_click(int(a.get("x", 0)), int(a.get("y", 0)), "left", 1)
             return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
         if name == "list_windows":

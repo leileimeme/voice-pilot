@@ -45,7 +45,9 @@ def main() -> int:
     names = [x["function"]["name"] for x in fastcore.TOOL_SCHEMA]
     ok &= check("有 read_screen", "read_screen" in names)
     ok &= check("有 read_window_text", "read_window_text" in names)
-    ok &= check("工具数=12", len(names) == 12, str(len(names)))
+    ok &= check("有 look_window（控件清单）", "look_window" in names)
+    ok &= check("click 支持 ref", "ref" in fastcore.TOOL_SCHEMA[[x["function"]["name"] for x in fastcore.TOOL_SCHEMA].index("click")]["function"]["parameters"]["properties"])
+    ok &= check("工具数=13", len(names) == 13, str(len(names)))
     ok &= check("只读工具不在可执行动作表", not any(n in fastcore._TOOL_ACTION
                                                     for n in fastcore.READ_ONLY_TOOLS
                                                     if n not in ("desktop_apps",)))
