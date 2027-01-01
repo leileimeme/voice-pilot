@@ -66,6 +66,7 @@
 | 话说到一半被截断 | `[audio] silence_s` 从 0.9 调到 1.0–1.2；或说话中间别停太久 |
 | 它总在我想完之前就开口 | `[llm] think_after_s` 从 1.3 调到 1.6–1.8；`[audio] silence_s` 调到 1.0 |
 | 说了「打开XX」它只答不动手 | 检查 `[llm] tools = true`；跑 `python tests/test_fastcore.py` 看匹配；新软件可加到 `fastcore.APPS` 或放桌面快捷方式（自动认） |
+| 打开了微信，接着说「看看有没有未读消息」不灵 | 已修：新增 `read_window_text`/`read_screen` 看屏幕工具 + 工具结果回传模型多轮；跑 `python tests/test_followup.py` 验证；截图识图需要 `[llm] vision_model = "deepseek-v4.1-flash"`（glm 不收图片） |
 | 下载没成 | 看 `logs/ops.jsonl` 的 `error`；网络类错误自动重试 1 次 |
 | 双击 bat 一闪而过 | 右键 → 编辑，确认 `PY` 路径存在；或在终端里 `python live.py --live` 看报错 |
 | 喇叭不出声 | `python mcp/tts.py "测试"` 单独测；仍没声查系统音量与默认输出设备 |

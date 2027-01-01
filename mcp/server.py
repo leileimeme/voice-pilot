@@ -351,6 +351,77 @@ def activate_window(hwnd: int) -> None:
     time.sleep(0.15)
 
 
+def read_window_text(hwnd: int, max_items: int = 40) -> dict:
+    """读一个窗口里的文字（先 Win32 子控件，再 UIA 浅层遍历）。
+
+    用于「看一下微信里有什么未读消息」这类「看内容」请求：
+    优先拿控件名（微信/QQ 的会话列表是 UIA ListItem，Name 就是会话名+未读提示），
+    拿不到就把窗口截图返回给能看图的模型（由调用方决定）。
+    """
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    items: list[dict] = []
+    title = _window_title(hwnd)
+
+    # 1) Win32 子控件
+    @_ct.WINFUNCTYPE(_ct.c_bool, _wt.HWND, _wt.LPARAM)
+    def _cb(ch, _):
+        if len(items) >= max_items:
+            return False
+        try:
+            ln = user32.GetWindowTextLengthW(ch)
+            if ln:
+                buf = _ct.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(ch, buf, ln + 1)
+                nm = buf.value.strip()
+                if nm:
+                    rc = _wt.RECT()
+                    user32.GetWindowRect(ch, _ct.byref(rc))
+                    items.append({"name": nm, "source": "win32",
+                                  "rect": [int(rc.left), int(rc.top), int(rc.right - rc.left),
+                                           int(rc.bottom - rc.top)]})
+        except Exception:
+            pass
+        return True
+
+    user32.EnumChildWindows(hwnd, _cb, 0)
+    if items:
+        return {"ok": True, "title": title, "source": "win32", "items": items[:max_items]}
+
+    # 2) UIA 浅层遍历（微信会话列表在这里）
+    try:
+        import uiautomation as auto  # 可选依赖
+        auto.SetGlobalSearchTimeout(0.8)
+        win = auto.ControlFromHandle(hwnd)
+        if win is not None:
+            def _walk(c, d=0):
+                if d > 10 or len(items) >= max_items:
+                    return
+                try:
+                    ch = c.GetChildren()
+                except Exception:
+                    return
+                for x in ch:
+                    try:
+                        nm = (x.Name or "").strip()
+                        ct = x.ControlTypeName or ""
+                        r = x.BoundingRectangle
+                    except Exception:
+                        continue
+                    if nm and len(nm) <= 60:
+                        items.append({"name": nm, "source": "uia", "type": ct,
+                                      "rect": [int(r.left), int(r.top), int(r.right - r.left),
+                                               int(r.bottom - r.top)]})
+                    _walk(x, d + 1)
+                    if len(items) >= max_items:
+                        return
+            _walk(win)
+    except Exception as e:
+        return {"ok": False, "title": title, "error": str(e)[:120], "items": items[:max_items]}
+    return {"ok": True, "title": title, "source": "uia", "items": items[:max_items]}
+
+
 # ---------------------------------------------------------------------------
 # UIA（延迟导入：没装 uiautomation 也能用其它工具）
 # ---------------------------------------------------------------------------

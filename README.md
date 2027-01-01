@@ -119,6 +119,7 @@ python live.py --once "下载何同学的最新视频，确认"  # 同句确认�
 python tests/test_stream.py       # 流式切句：不重复、不播残句、取消/异常安全
 python tests/test_fastcore.py     # 快路径匹配/无动词/桌面快捷方式/工具调用解析/嘴炮兜底
 python tests/test_wake_flow.py    # 唤醒/静默/播放门控/自适应门限（不依赖麦克风）
+python tests/test_followup.py     # 会话式追问：不误开软件/复合命令/看屏幕工具
 python tests/test_ops_safety.py   # 下载安全边界：文件名/重名/大小/扩展名/BV/确认词
 python tests/bench_llm.py -n 6    # 主备模型 TTFT / 首句 / 整段 独立基准
 python live.py --simulate asr/test/sim/*.wav   # 离线回放唤醒 → 指令 → 静默

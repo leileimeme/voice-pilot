@@ -94,7 +94,10 @@ SYSTEM_PROMPT_TOOLS = (
     "你是坐在用户电脑里的语音助手。"
     "用户要你操作电脑（打开软件/网页、搜索、按键、输入文字、点击、看桌面软件、调音量、列窗口）时，"
     "必须直接调用工具真的去做，不要只回答“好的，我来帮你打开…”这类话，不要反问，不要讲步骤。"
-    "工具执行完后，用一句不超过20字的中文说结果，比如“打开了。”。"
+    "用户让你「看一下/查一下」某个软件或屏幕里的内容（有没有未读消息、页面上写了什么、现在是什么界面）时，"
+    "调 read_window_text 或 read_screen（question 写清要看什么，window 写软件名），"
+    "拿到返回的文字结果后再回答——不要只列窗口标题就说过看不到。"
+    "工具执行完后，用一句不超过20字的中文说结果，比如“打开了。”或“有两条未读，是订阅号和微信支付。”。"
     "纯聊天或提问时不调工具，直接用大白话答，最多两句、不超过30字。"
     "不输出markdown、代码、列表、括号。"
 )
@@ -102,20 +105,24 @@ SYSTEM_PROMPT_TOOLS = (
 
 def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = None,
                cancel=None, model: str | None = None, state: dict | None = None,
-               peers: list | None = None, tools: list | None = None) -> tuple[str, dict]:
+               peers: list | None = None, tools: list | None = None,
+               messages: list | None = None) -> tuple[str, dict]:
     """流式调用模型，按句回调 on_sentence(句子) 让 TTS 立刻开播。
 
     deadline: 绝对时间（time.time()）；到点立刻收手（已播句子照播，没播的丢弃）。
     cancel:   外部取消（有 .is_set() 即可；新指令/「安静」时置位）。
     state:    可选，实时写 first_ms（竞速用，能第一时看到谁先出字）。
+    messages: 可选，完整对话（多轮工具循环用：system → user → assistant(tool_calls) → tool → …）；
+              给了就不再用 user_text 拼默认消息。
     返回 (完整文本, meta)；meta 里有 model / first_ms / ms / sentences / aborted / error。
     """
     import socket
     lc = cfg["llm"]
     body = {
         "model": model or lc["model"],
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT_TOOLS if tools else SYSTEM_PROMPT},
-                     {"role": "user", "content": user_text}],
+        "messages": messages if messages else [
+            {"role": "system", "content": SYSTEM_PROMPT_TOOLS if tools else SYSTEM_PROMPT},
+            {"role": "user", "content": user_text}],
         "max_tokens": lc.get("max_tokens", 60),
         "stream": True,
         "temperature": lc.get("temperature", 0.5),
@@ -798,7 +805,7 @@ class LiveEngine:
         meta = winner["meta"] or {}
         tcs_win = list(meta.get("tool_calls") or [])
         if tcs_win:
-            return self._run_tools(rec, tcs_win, t_heard, t0, first_audio)
+            return self._run_tools(rec, tcs_win, t_heard, t0, first_audio, text=text)
         # 兜底：模型嘴上说「我来帮你打开X/搜一下X」却没调工具 → 替它真的做掉（杜绝嘴炮）
         full_txt = meta.get("full") or winner.get("full") or ""
         pa = fastcore.promise_action(full_txt) if use_tools and full_txt else None
@@ -828,45 +835,115 @@ class LiveEngine:
         return rec
 
     def _run_tools(self, rec: dict, calls: list, t_heard: float, t0: float,
-                   first_audio: dict) -> dict:
-        """执行大模型发来的工具调用（真动手），再用一句话汇报结果。"""
+                   first_audio: dict, text: str = "") -> dict:
+        """执行大模型发来的工具调用（真动手），把结果回传给模型继续推理（最多 3 轮）。
+
+        以前只做一轮：模型调一次工具就把固定句子念出来（「现在开着N个窗口。」），
+        所以「打开微信后帮我看看未读消息」永远答不了。现在：
+          第 1 轮执行工具 → 结果作为 tool 消息回给模型 → 模型要么再调工具、要么用人话回答。
+        """
         self.set_state("act")
-        results = []
-        for c in calls[:3]:            # 最多串 3 个动作，防乱来
-            nm = str(c.get("name") or "")
-            args = c.get("arguments") or {}
-            r = fastcore.run_tool(nm, args, self.cfg)
-            results.append(r)
-            self._dbg("tool", nm, args, r) if os.environ.get("VP_DEBUG") else None
+        lc = self.cfg["llm"]
+        budget = float(lc.get("budget_s", 3.5))
+        deadline = time.time() + max(budget, float(lc.get("tool_budget_s", 12.0)))
+        cancel = getattr(self, "_cancel", None)
+        # 工具阶段也算「忙」：麦克风来的后续句子先排队，别把模型/工具打断
+        self._busy_depth = getattr(self, "_busy_depth", 0) + 1
+        try:
+            return self._run_tools_inner(rec, calls, t_heard, t0, first_audio, text, lc,
+                                         deadline, cancel)
+        finally:
+            self._busy_depth = max(0, getattr(self, "_busy_depth", 1) - 1)
+
+    def busy(self) -> bool:
+        """引擎是否正在处理（LLM/工具/播报）：排队的后续文本等它忙完再合并。"""
+        try:
+            if getattr(self, "_busy_depth", 0) > 0:
+                return True
+            return bool(self.voice.busy())
+        except Exception:
+            return False
+
+    def _run_tools_inner(self, rec: dict, calls: list, t_heard: float, t0: float,
+                         first_audio: dict, text: str, lc: dict, deadline: float,
+                         cancel) -> dict:
+        msgs: list = [
+            {"role": "system", "content": SYSTEM_PROMPT_TOOLS},
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": f"call_{i}", "type": "function",
+                 "function": {"name": c.get("name"), "arguments": json.dumps(c.get("arguments") or {},
+                                                                               ensure_ascii=False)}}
+                for i, c in enumerate(calls[:3])]},
+            # 占位，下面逐个追加 tool 结果（顺序必须和 tool_calls 对应）
+        ]
+        all_results: list = []
+        spoken_any = first_audio["played"] > 0
+        pending = calls[:3]
+        round_i = 0
+        final_text = ""
+        while pending and round_i < int(lc.get("tool_rounds", 3)):
+            round_i += 1
+            results = []
+            for c in pending:
+                nm = str(c.get("name") or "")
+                args = c.get("arguments") or {}
+                r = fastcore.run_tool(nm, args, self.cfg)
+                results.append(r)
+                if os.environ.get("VP_DEBUG"):
+                    self._dbg("tool", nm, args, r)
+            all_results.extend(results)
+            for i, r in enumerate(results):
+                content = json.dumps(r, ensure_ascii=False)[:1500]
+                msgs.append({"role": "tool", "tool_call_id": f"call_{len(all_results) - len(results) + i}",
+                             "content": content})
+            # 让模型看结果：要么再调工具，要么直接回答
+            next_calls = []
+            next_msg = None
+            for attempt in range(2):
+                try:
+                    _full, meta2 = llm_stream(
+                        self.cfg, "", lambda s: None, deadline=deadline, cancel=cancel,
+                        model=lc["model"], tools=fastcore.TOOL_SCHEMA, messages=msgs)
+                except Exception as e:
+                    rec["tool_error"] = str(e)[:120]
+                    break
+                m2 = (meta2 or {})
+                next_calls = list(m2.get("tool_calls") or [])
+                next_msg = (m2.get("full") or "").strip()
+                break
+            if next_calls:
+                msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                    {"id": f"call_{len(all_results) + i}", "type": "function",
+                     "function": {"name": c.get("name"),
+                                  "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False)}}
+                    for i, c in enumerate(next_calls[:2])]})
+                pending = next_calls[:2]
+                continue
+            if next_msg:
+                final_text = next_msg
+                break
+            break
         rec["path"] = "llm-tool"
         rec["tools"] = [{"name": c.get("name"), "args": c.get("arguments"),
-                         "ok": next((r.get("ok") for r in results[i:i + 1]), None)}
+                         "ok": all_results[i].get("ok") if i < len(all_results) else None}
                         for i, c in enumerate(calls[:3])]
-        rec["action"] = results
-        ok_all = all(r.get("ok") for r in results) if results else False
-        # 结果汇报：桌面上有哪些软件要动态说名字，其余用固定短句
-        rep = ""
-        for c, r in zip(calls[:3], results):
-            if not r.get("ok"):
-                rep = "这个没做成，等会儿再试一次吧。"
-                break
-            nm = c.get("name")
-            if nm == "desktop_apps":
-                rep = fastcore.desktop_reply(r.get("apps") or [])
-            elif nm == "list_windows":
-                rep = f"现在开着{len(r.get('windows') or [])}个窗口。"
-            elif nm in ("open_app", "open_url", "settings"):
-                rep = fastcore.quick_reply({"kind": nm if nm != "settings" else "settings"})
+        rec["action"] = all_results
+        rec["tool_rounds"] = round_i
+        ok_all = all(r.get("ok") for r in all_results) if all_results else False
+        # 结果汇报：模型给了自然答复就用它的；否则用本地固定短句
+        rep = final_text.strip()
         if not rep:
-            rep = "弄好了。" if ok_all else "这个没做成，等会儿再试一次吧。"
+            rep = self._tools_reply(pending or calls[:3], all_results[-len(pending or calls[:3]):], ok_all)
         now = time.time()
         rec["t_ack"] = rec.get("t_ack") or 0
         if first_audio["played"] == 0:
             first_audio["t"] = round((now - t_heard) * 1000)
             first_audio["played"] = 1
             first_audio["sent_t"] = first_audio["t"]
-        if not self.quiet:
+        if rep and not self.quiet:
             self._say_metric(rep)
+        rec["reply"] = rep[:200]
         rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
         rec["t_actionable"] = round((now - t_heard) * 1000)
         rec["t_action"] = round((time.time() - t0) * 1000)
@@ -874,6 +951,31 @@ class LiveEngine:
         self._metric(rec)
         self.set_state("listen")
         return rec
+
+    @staticmethod
+    def _tools_reply(calls: list, results: list, ok_all: bool) -> str:
+        """模型没给自然答复时的本地短句汇报。"""
+        rep = ""
+        for c, r in zip(calls, results):
+            if not r.get("ok"):
+                err = str(r.get("error") or "")
+                if "没找到" in err:
+                    rep = "没找到这个窗口，先打开它吧。"
+                else:
+                    rep = "这个没做成，等会儿再试一次吧。"
+                break
+            nm = c.get("name")
+            if nm == "desktop_apps":
+                rep = fastcore.desktop_reply(r.get("apps") or [])
+            elif nm == "list_windows":
+                rep = f"现在开着{len(r.get('windows') or [])}个窗口。"
+            elif nm in ("read_screen", "read_window_text"):
+                rep = (str(r.get("text") or "") or "没看清屏幕上的内容。")[:60]
+            elif nm in ("open_app", "open_url", "settings"):
+                rep = fastcore.quick_reply({"kind": nm if nm != "settings" else "settings"})
+        if not rep:
+            rep = "弄好了。" if ok_all else "这个没做成，等会儿再试一次吧。"
+        return rep
 
     # 兼容旧字段
     @property
@@ -914,6 +1016,8 @@ class MicLoop:
         # 刚唤醒后的短暂窗口：这时用户紧接着说的命令即使和「我在。」播报撞在一起，
         # 也要当命令处理（否则「Hey Buddy」→「打开记事本」会被当成播放背景忽略）
         self._await_until = 0.0
+        # 引擎正忙（在处理上一句 / 在等大模型）时到达的后续文本：排队，忙完合并处理
+        self._pending_texts: list[str] = []
         # WebRTC VAD（可选）：配合电平门限抑制稳态噪声（风扇/空调/音乐）误判成「有人说话」。
         # 没装 webrtcvad-wheels 就静默退回纯电平判断（不影响主流程）。
         self._vad = None
@@ -1086,6 +1190,12 @@ class MicLoop:
             print(f"[ignored·静默] {text}", flush=True)
             return False
         if self.awake and now < self.awake_until:
+            # ASR 把一句长命令切成两段时会连着来（「你看一下我桌面上」+「桌面上有」）：
+            # 上一句还在处理（模型/工具/播报）时，新文本先排队，忙完再接着处理。
+            if getattr(self.eng, "busy", None) and self.eng.busy():
+                self._pending_texts.append(text)
+                print(f"[queued·正在忙] {text}", flush=True)
+                return True
             self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
             print(f"[heard] {text}", flush=True)
             self.eng.handle(text, t_heard=t_heard, opts=opts)
@@ -1289,6 +1399,14 @@ class MicLoop:
                             except Exception:
                                 pass
                         print("[hw] 唤醒键：进入监听窗口", flush=True)
+                    # 忙时排队的后续文本（ASR 把一句切成两段）：合并成一句再处理
+                    pend = getattr(self, "_pending_texts", None) or []
+                    if pend and not (getattr(self.eng, "busy", None) and self.eng.busy()):
+                        merged = "，".join(pend).strip("，。 ")
+                        pend.clear()
+                        if merged and len(merged) >= 2 and not self.eng.quiet:
+                            print(f"[queued→合并] {merged}", flush=True)
+                            self.process_text(merged, time.time(), opts={})
                     time.sleep(0.1)
             except KeyboardInterrupt:
                 print("\n[live] 停止")

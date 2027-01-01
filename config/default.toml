@@ -22,6 +22,13 @@ think_max_s = 2.2
 # 让大模型在需要操作电脑时直接调工具真的去做（开应用/搜索/按键/输入/点击…白名单见 fastcore.TOOL_SCHEMA）
 # 关掉就回到纯聊天（不再动手）
 tools = true
+# 工具结果回传给模型继续推理：最多几轮 / 整个工具阶段的时间预算（秒）
+# 「打开微信→看未读消息」这类多步指令靠它；一轮太短会让模型只念「开着N个窗口」
+tool_rounds = 3
+tool_budget_s = 12.0
+# 看屏幕用的视觉模型（主模型 glm 不收图片）：read_screen 截图后交给它读成文字
+vision_model = "deepseek-v4.1-flash"
+vision_timeout_s = 25.0
 reasoning_effort = "none"
 max_tokens = 60
 temperature = 0.5

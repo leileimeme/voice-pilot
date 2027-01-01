@@ -117,6 +117,17 @@ def _norm(text: str) -> str:
 _CHAT_HINT = ("怎么", "为什么", "什么是", "是什", "你觉得", "做什么", "能做", "能干",
               "你会", "你叫", "你好", "谢谢", "打不开", "没反应", "不了", "how", "what", "why")
 
+# 会话式追问提示（不是「打开软件」，而是「在里面看/查/找/读」）：
+# 看到软件名 + 这些词且没说「打开」时，交给大模型处理，不抢成 open_app。
+_FOLLOW_HINT = ("看一下", "看看", "看下", "查一下", "查看", "有没有", "未读", "消息", "聊天",
+                "记录", "内容", "里面", "有什么", "哪些", "哪个", "找一下", "找找", "读一下",
+                "回复", "发给", "发消息", "搜一下", "搜索")
+
+# 复合命令（「打开微信然后看一下有没有未读」）：本地快路径只做第一件事会丢掉后半句，
+# 整句交给大模型多步执行（open_app → read_window_text/read_screen）。
+_COMPOUND_RE = re.compile(r"(?:然后|接着|之后|顺便|并且|同时|完了|再|把).{0,8}"
+                          r"(?:看|查|找|读|发|回|搜|打开|输入|写|点|按)")
+
 
 def _is_command_like(t: str, pre: str) -> bool:
     """是不是「去执行」类的短命令（而不是在聊天/提问）。
@@ -212,7 +223,12 @@ def _desktop_shortcuts() -> list:
 
 
 def find_shortcut(name: str) -> str | None:
-    """按名字找桌面快捷方式（精确 → 包含 → 忽略空格大小写），返回全路径。"""
+    """按名字找桌面快捷方式（精确 → 短名包含），返回全路径。
+
+    注意：**不做反向包含**（快捷方式名出现在用户长句里不算命中）——
+    以前 `k in key` 让「看一下微信有没有未读消息」这种长句被误判成「打开微信」，
+    把大模型路径整个抢走（用户实测：说开后没反应）。
+    """
     if not name:
         return None
     key = re.sub(r"[\s·_-]", "", (name or "").lower())
@@ -221,9 +237,10 @@ def find_shortcut(name: str) -> str | None:
     for stem, path in _desktop_shortcuts():
         if re.sub(r"[\s·_-]", "", stem.lower()) == key:
             return path
+    # 允许用户多说一两个字（「微信电脑版」→「微信」），但只认前/后缀，不认中间长句
     for stem, path in _desktop_shortcuts():
         k = re.sub(r"[\s·_-]", "", stem.lower())
-        if key in k or k in key:
+        if len(k) >= 2 and len(key) - len(k) <= 4 and (key.startswith(k) or key.endswith(k)):
             return path
     return None
 
@@ -288,6 +305,19 @@ TOOL_SCHEMA = [
     {"type": "function", "function": {
         "name": "volume", "description": "设置系统音量（0-100）",
         "parameters": {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}}},
+    # 看屏幕（眼睛）：模型自己不能看图，所以 read_screen 内部用视觉模型读截图后回传文字结果。
+    # 「看一下微信/网页/屏幕上有什么」这类「看内容」的请求走这个，不要再拿 list_windows 硬答。
+    {"type": "function", "function": {
+        "name": "read_screen", "description": "看屏幕内容（截图后由视觉模型读图回答）。问「有没有未读消息/页面上写了什么/现在打开的是什么界面」时必须用它，而不是 list_windows",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string", "description": "要在屏幕上找什么/回答什么，如「微信会话列表里哪些有未读红点」"},
+            "window": {"type": "string", "description": "可选：只看某个窗口（标题关键词，如 微信）"}},
+            "required": ["question"]}}},
+    {"type": "function", "function": {
+        "name": "read_window_text", "description": "读取某个窗口里的文字（控件名/列表项，如微信会话列表、聊天记录标题）",
+        "parameters": {"type": "object", "properties": {
+            "window": {"type": "string", "description": "窗口标题关键词，如 微信"}},
+            "required": ["window"]}}},
 ]
 
 # 工具名 → fastcore 动作 kind（可以直接用 run() 或本地执行）
@@ -298,6 +328,160 @@ _TOOL_ACTION = {
     "desktop_apps": lambda a: {"kind": "desktop_apps"},
     "volume": lambda a: {"kind": "volume", "value": int(a.get("value", 50))},
 }
+
+
+# ---------------------------------------------------------------------------
+# 眼睛：截图 + 视觉模型读图。主模型（glm-5.3-flash）不收图片，所以由这里
+# 调能看图的模型（deepseek-v4.1-flash）把图读成文字，再作为工具结果回给主模型。
+# ---------------------------------------------------------------------------
+def _vision_cfg(cfg: dict | None) -> dict:
+    lc = (cfg or {}).get("llm") or {}
+    return {
+        "base_url": lc.get("base_url", "https://xn--ai-xg4e312c.com/v1"),
+        "api_key": lc.get("api_key", ""),
+        "model": lc.get("vision_model", "deepseek-v4.1-flash"),
+        "timeout_s": float(lc.get("vision_timeout_s", 25)),
+    }
+
+
+def _clean_vision_text(msg: dict) -> str:
+    """视觉模型的回复清洗：有的模型把分析过程塞进 content（不是 reasoning_content），
+    要剥掉推理块只留结论；没有结论才退回推理串。"""
+    c = (msg.get("content") or "").strip()
+    r_ = (msg.get("reasoning_content") or "").strip()
+    if c and not re.match(r"^\s*(?:\d+[\.\)）]|分析|思路|我们|需要|用户|首先)", c):
+        return c
+    # content 里是分析过程 → 从里面抽结论行（带名字的短行）最靠后的那几行
+    src = c or r_
+    lines = [ln.strip(" -*•\t") for ln in src.splitlines() if ln.strip()]
+    tail = [ln for ln in lines if 0 < len(ln) <= 30 and not ln.endswith((":", "："))]
+    if tail:
+        return "；".join(tail[-6:])
+    return (c or r_)[:300]
+
+
+def vision_ask(cfg: dict | None, image_b64: str, question: str, max_tokens: int = 900) -> dict:
+    """把一张 PNG(base64) 给视觉模型看，返回 {ok, text, error}。同步调用。"""
+    vc = _vision_cfg(cfg)
+    if not vc["api_key"]:
+        return {"ok": False, "error": "没配置模型 key，看不了屏幕"}
+    import http.client
+    import json as _json
+    host = vc["base_url"].split("//", 1)[1].split("/", 1)[0]
+    path = "/" + vc["base_url"].split("//", 1)[1].split("/", 1)[1].rstrip("/") + "/chat/completions"
+    body = {
+        "model": vc["model"],
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": question},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}},
+        ]}],
+        "max_tokens": max_tokens,
+        "temperature": 0.2,
+    }
+    try:
+        c = http.client.HTTPSConnection(host, 443, timeout=vc["timeout_s"])
+        c.request("POST", path, _json.dumps(body).encode(), {
+            "Authorization": "Bearer " + vc["api_key"], "Content-Type": "application/json"})
+        r = c.getresponse()
+        raw = r.read()
+        if r.status != 200:
+            return {"ok": False, "error": f"视觉模型 HTTP {r.status}: {raw[:120]!r}"}
+        d = _json.loads(raw)
+        msg = d["choices"][0]["message"]
+        txt = _clean_vision_text(msg)
+        return {"ok": bool(txt), "text": txt[:600], "error": None if txt else "视觉模型没给回复"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
+
+
+def _find_window(title_kw: str = "") -> dict | None:
+    """按标题关键词找可见窗口。"""
+    try:
+        mod = _mcp_import()
+        for w in mod.list_windows():
+            t = (w.get("title") or "")
+            if title_kw and title_kw.lower() in t.lower():
+                return w
+        if not title_kw:
+            return None
+    except Exception:
+        return None
+    return None
+
+
+def read_screen(cfg: dict | None, question: str = "", window: str = "") -> dict:
+    """看屏幕（可选只看某个窗口）：截屏 → 视觉模型读图 → 文字结果。"""
+    try:
+        mod = _mcp_import()
+    except Exception as e:
+        return {"ok": False, "error": "看不了屏幕：" + str(e)[:100]}
+    try:
+        if window:
+            w = _find_window(window)
+            if w is None:
+                return {"ok": False, "error": f"没找到「{window}」窗口", "text": ""}
+            # 先把窗口提到前台再截，不然可能被别的窗口盖住/截到别的界面
+            try:
+                mod.activate_window(w["hwnd"])
+                time.sleep(0.25)
+                w = _find_window(window) or w
+            except Exception:
+                pass
+            r = w["rect"]
+            shot = mod.screenshot_region(*r)
+            q = (question or "屏幕上有什么") + f"\n（这是「{window}」窗口的截图，请只根据图里的内容回答）"
+        else:
+            shot = mod.screenshot(max_side=900)
+            q = (question or "屏幕上有什么") + "\n（这是整屏截图，请只根据图里的内容回答）"
+        v = vision_ask(cfg, shot["image_b64"], q)
+        if not v.get("ok"):
+            return {"ok": False, "text": "", "error": v.get("error")}
+        return {"ok": True, "text": v["text"], "window": window or "屏幕"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160], "text": ""}
+
+
+def read_window_uia(window: str = "") -> dict:
+    """读窗口里的控件文字（会话列表等），不截图、毫秒级。
+
+    返回 {ok, items: 会话/列表项名字（去掉置顶、按钮等噪声），unread: 名字里带未读标记的}.
+    """
+    try:
+        mod = _mcp_import()
+        w = _find_window(window) if window else None
+        if w is None:
+            return {"ok": False, "error": f"没找到「{window}」窗口"}
+        r = mod.read_window_text(w["hwnd"], max_items=80)
+        if not r.get("ok"):
+            return r
+        # 只留列表项/文本/按钮名，去重；优先要 ListItemControl（会话行）
+        names, seen, unread = [], set(), []
+        for it in r.get("items") or []:
+            nm = it.get("name") or ""
+            t = it.get("type") or ""
+            if not nm or nm in seen:
+                continue
+            if t not in ("ListItemControl", "TextControl", "ButtonControl", None):
+                continue
+            # 去掉「已置顶」后缀和纯装饰项
+            clean = nm.replace("已置顶", "").strip()
+            if not clean or clean in ("俗", "SessionListItem", "聊天", "通讯录", "收藏", "聊天文件",
+                                      "朋友圈", "视频号", "小程序面板", "手机", "设置及其他",
+                                      "发起群聊", "置顶", "最小化", "最大化", "关闭", "导航"):
+                continue
+            if clean in seen:
+                continue
+            seen.add(clean)
+            if "条新消息" in clean or "未读" in clean:
+                unread.append(clean)
+            names.append(clean)
+        return {"ok": True, "window": window, "items": names[:40], "unread": unread, "count": len(names)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:160]}
+
+
+# 哪些工具「只读、不该被 promise_action 当动作」——不发命令，仅信息
+READ_ONLY_TOOLS = ("desktop_apps", "list_windows", "read_screen", "read_window_text")
 
 
 def tool_action(call_name: str, args: dict):
@@ -332,6 +516,10 @@ def match(text: str) -> dict | None:
     if "锁屏" in t or "锁定电脑" in t:
         return {"kind": "lock"}
 
+    # 复合命令（打开微信然后看一下有没有未读）→ 整句给大模型多步做，别只做第一件事
+    if _COMPOUND_RE.search(t):
+        return None
+
     # 音量（粗匹配）
     m = re.search(r"(?:音量|声音).{0,4}?([0-9]{1,3})", t)
     if m:
@@ -360,13 +548,19 @@ def match(text: str) -> dict | None:
     if any(k in t for k in _CHAT_HINT):
         return None      # 问句/聊天（「为什么X打不开」「你觉得…」）不抢去执行
     ask = any(k in t for k in ("打开", "启动", "运行", "开一下", "开个"))
+    # 会话式追问（「帮我看一下微信有没有未读消息」「微信里有哪些聊天」）：不是「打开软件」，
+    # 必须交给大模型去查/去看；这里有软件名也不能抢成「打开它」。
+    if not ask and any(k in t for k in _FOLLOW_HINT) and any(n in t for n in APPS):
+        return None
     for name in sorted(APPS, key=len, reverse=True):
         if name in t and (ask or "打开" in t or "启动" in t or "运行" in t
                           or _is_command_like(t, pre)):
             return {"kind": "open_app", "cmd": APPS[name], "name": name}
 
-    # 桌面快捷方式兜底：APPS 表没收的软件（QQ、Steam、炉石传说…）按桌面图标名开
-    if len(pre) <= 16 and not any(k in t for k in _CHAT_HINT):
+    # 桌面快捷方式兜底：APPS 表没收的软件（QQ、Steam、炉石传说…）按桌面图标名开。
+    # 只认「光说名字 / 打开+名字」的短句（<=10 字），长句是会话式请求，交给大模型，
+    # 否则「看一下微信有没有未读消息」会被这里抢成「打开微信」。
+    if len(pre) <= 10 and not any(k in t for k in _CHAT_HINT):
         w = find_shortcut(pre)
         if w:
             return {"kind": "open_app", "cmd": [w], "name": Path(w).stem}
@@ -453,6 +647,34 @@ def run_tool(name: str, args: dict, cfg: dict | None = None) -> dict:
             ws = _mcp_import().list_windows()
             return {"ok": True, "tool": name, "windows": ws[:12], "count": len(ws),
                     "ms": round((time.time() - t0) * 1000)}
+        if name == "read_screen":
+            question = str(a.get("question") or "")
+            window = str(a.get("window") or "")
+            # 先试 UIA 文字（毫秒级、无网络）：控件里能读到会话名/未读数就不用等截图识图
+            if window and any(k in question for k in ("未读", "会话", "聊天", "列表", "消息")):
+                w = _find_window(window)
+                if w is not None:
+                    try:
+                        u = read_window_uia(window)
+                        if u.get("ok") and u.get("items"):
+                            un = u.get("unread") or []
+                            txt = ("窗口里这些会话有未读提示：" + "、".join(un)) if un else (
+                                "窗口里没看到未读提示。会话：" + "、".join(u["items"][:20]))
+                            r = {"ok": True, "tool": name, "source": "uia", "window": window,
+                                 "text": txt, "unread": un, "items": u["items"][:20],
+                                 "ms": round((time.time() - t0) * 1000)}
+                            return r
+                    except Exception:
+                        pass
+            r = read_screen(cfg, question, window)
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "read_window_text":
+            r = read_window_uia(str(a.get("window") or ""))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
         if name == "sleep":
             time.sleep(max(0.0, min(2.0, float(a.get("seconds", 0.5)))))
             return {"ok": True, "tool": name}
