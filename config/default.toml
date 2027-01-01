@@ -19,6 +19,9 @@ budget_s = 3.5
 # 语境自适应（说话中停顿过/句尾语气没收住/句子长）会自动多加 0.2-0.9s，上限 think_max_s
 think_after_s = 1.3
 think_max_s = 2.2
+# 让大模型在需要操作电脑时直接调工具真的去做（开应用/搜索/按键/输入/点击…白名单见 fastcore.TOOL_SCHEMA）
+# 关掉就回到纯聊天（不再动手）
+tools = true
 reasoning_effort = "none"
 max_tokens = 60
 temperature = 0.5

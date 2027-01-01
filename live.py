@@ -83,10 +83,20 @@ SYSTEM_PROMPT = (
     "让你做事时先说一句你要做什么，不要反问；不知道就直说不知道。"
 )
 
+# 带工具时的系统提示：要求「直接调工具真做」，不许只嘴上答应（杜绝嘴炮）
+SYSTEM_PROMPT_TOOLS = (
+    "你是坐在用户电脑里的语音助手。"
+    "用户要你操作电脑（打开软件/网页、搜索、按键、输入文字、点击、看桌面软件、调音量、列窗口）时，"
+    "必须直接调用工具真的去做，不要只回答“好的，我来帮你打开…”这类话，不要反问，不要讲步骤。"
+    "工具执行完后，用一句不超过20字的中文说结果，比如“打开了。”。"
+    "纯聊天或提问时不调工具，直接用大白话答，最多两句、不超过30字。"
+    "不输出markdown、代码、列表、括号。"
+)
+
 
 def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = None,
                cancel=None, model: str | None = None, state: dict | None = None,
-               peers: list | None = None) -> tuple[str, dict]:
+               peers: list | None = None, tools: list | None = None) -> tuple[str, dict]:
     """流式调用模型，按句回调 on_sentence(句子) 让 TTS 立刻开播。
 
     deadline: 绝对时间（time.time()）；到点立刻收手（已播句子照播，没播的丢弃）。
@@ -98,12 +108,16 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
     lc = cfg["llm"]
     body = {
         "model": model or lc["model"],
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT_TOOLS if tools else SYSTEM_PROMPT},
                      {"role": "user", "content": user_text}],
         "max_tokens": lc.get("max_tokens", 60),
         "stream": True,
         "temperature": lc.get("temperature", 0.5),
     }
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+        body["max_tokens"] = max(int(lc.get("max_tokens", 60)), 160)
     if lc.get("reasoning_effort"):
         body["reasoning_effort"] = lc["reasoning_effort"]
     host = lc["base_url"].split("//", 1)[1].split("/", 1)[0]
@@ -117,6 +131,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
     state["buf"] = ""
     conn = http.client.HTTPSConnection(host, 443, timeout=lc.get("timeout_s", 15))
     buf, full = "", ""
+    tcs: dict = {}          # 流式 tool_calls 累积：index -> {name, arguments}
 
     def budget_left() -> float | None:
         return None if deadline is None else deadline - time.time()
@@ -178,6 +193,23 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
             except Exception:
                 continue
             delta = ((j.get("choices") or [{}])[0].get("delta") or {})
+            for tcf in (delta.get("tool_calls") or []):
+                idx = tcf.get("index", 0)
+                slot = tcs.setdefault(idx, {"name": "", "arguments": ""})
+                fn = tcf.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] = str(fn["name"])
+                if fn.get("arguments"):
+                    slot["arguments"] += str(fn["arguments"])
+                if not state.get("tool_hit"):
+                    state["tool_hit"] = True
+                    state["first"] = True
+                    if meta["first_ms"] is None:
+                        meta["first_ms"] = round((time.time() - t_start) * 1000)
+                        state["first_ms"] = meta["first_ms"]
+                        for p_ in (peers or []):
+                            if p_ is not state:
+                                p_["cancel"].set()
             piece = delta.get("content") or ""
             if piece:
                 if meta["first_ms"] is None:
@@ -234,6 +266,20 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
                 state["spoken"] = True
                 state["buf"] = ""
                 on_sentence(tail)
+    if tcs:
+        calls = []
+        for _i, slot in sorted(tcs.items()):
+            if not slot.get("name"):
+                continue
+            try:
+                a = json.loads(slot.get("arguments") or "{}")
+            except Exception:
+                a = {}
+            calls.append({"name": slot["name"], "arguments": a if isinstance(a, dict) else {}})
+        if calls and meta.get("aborted") in (None, "timeout"):
+            meta["tool_calls"] = calls
+            state["spoken"] = True      # 工具调用也算「有结果」，让等待循环马上收手
+            state["first"] = True
     meta["ms"] = round((time.time() - t_start) * 1000)
     meta["full"] = full
     state["meta"] = meta
@@ -623,6 +669,8 @@ class LiveEngine:
         # 主线程不阻塞等模型：任一条先出字就返回；到预算还没字就给兜底话术
         lock = threading.Lock()
         win: dict = {"state": None}
+        # 带工具：模型对需要操作电脑的请求直接调工具真做（安全白名单见 fastcore.TOOL_SCHEMA）
+        use_tools = bool(self.cfg["llm"].get("tools", True)) and not self.quiet
         threading.Thread(target=think_whisper, daemon=True).start()
 
         def race_call(m: str, st: dict) -> None:
@@ -635,7 +683,13 @@ class LiveEngine:
 
             try:
                 _full, meta = llm_stream(self.cfg, text, cb, deadline=deadline, cancel=st["cancel"],
-                                         model=m, state=st, peers=states)
+                                         model=m, state=st, peers=states,
+                                         tools=fastcore.TOOL_SCHEMA if use_tools else None)
+                # 工具调用没有句子回调 → cb 不会设赢家；这里补上（谁先给出 tool_calls 谁赢）
+                if meta.get("tool_calls"):
+                    with lock:
+                        if win["state"] is None:
+                            win["state"] = st
                 _model_note(m, meta.get("first_ms"), meta.get("error") or
                             ("empty" if meta.get("first_ms") is None else None))
             except Exception as e:
@@ -701,6 +755,15 @@ class LiveEngine:
         if winner is None:
             rec["path"] = "llm-empty"
             rec["aborted"] = "budget" if time.time() >= deadline else ("cancel" if cancel.is_set() else "error")
+            # 大模型没成（超时/报错/空）但这句话其实是「打开/搜索」类命令 → 本地直接做掉，别让用户白等
+            if not cancel.is_set():
+                pa = fastcore.promise_action(text)
+                if pa is not None:
+                    try:
+                        rs = fastcore.run(pa)
+                        rec["fallback_action"] = {"action": pa, "ok": rs.get("ok"), "ms": rs.get("ms")}
+                    except Exception as e:
+                        rec["fallback_action"] = {"action": pa, "ok": False, "error": str(e)[:80]}
             if not rec.get("llm_error"):
                 for st in states:
                     m_ = st.get("meta") or {}
@@ -720,6 +783,18 @@ class LiveEngine:
             return rec
 
         meta = winner["meta"] or {}
+        tcs_win = list(meta.get("tool_calls") or [])
+        if tcs_win:
+            return self._run_tools(rec, tcs_win, t_heard, t0, first_audio)
+        # 兜底：模型嘴上说「我来帮你打开X/搜一下X」却没调工具 → 替它真的做掉（杜绝嘴炮）
+        full_txt = meta.get("full") or winner.get("full") or ""
+        pa = fastcore.promise_action(full_txt) if use_tools and full_txt else None
+        if pa is not None:
+            try:
+                rs = fastcore.run(pa)
+                rec["promise_done"] = {"action": pa, "ok": rs.get("ok"), "ms": rs.get("ms")}
+            except Exception as e:
+                rec["promise_done"] = {"action": pa, "ok": False, "error": str(e)[:80]}
         if not winner.get("meta"):
             # 赢家还在出字（已经播了整句）：不等它结束，剩下的话线程自己会播完
             meta = {"model": next((m for m, st in zip(models, states) if st is winner), None),
@@ -735,6 +810,54 @@ class LiveEngine:
         # t_actionable = 用户拿到完整第一句的时刻（没整句则取预算到点返回时刻）
         rec["t_actionable"] = first_audio["sent_t"] if first_audio["sent_t"] is not None else round((time.time() - t_heard) * 1000)
         rec["t_action"] = round((time.time() - t0) * 1000)
+        self._metric(rec)
+        self.set_state("listen")
+        return rec
+
+    def _run_tools(self, rec: dict, calls: list, t_heard: float, t0: float,
+                   first_audio: dict) -> dict:
+        """执行大模型发来的工具调用（真动手），再用一句话汇报结果。"""
+        self.set_state("act")
+        results = []
+        for c in calls[:3]:            # 最多串 3 个动作，防乱来
+            nm = str(c.get("name") or "")
+            args = c.get("arguments") or {}
+            r = fastcore.run_tool(nm, args, self.cfg)
+            results.append(r)
+            self._dbg("tool", nm, args, r) if os.environ.get("VP_DEBUG") else None
+        rec["path"] = "llm-tool"
+        rec["tools"] = [{"name": c.get("name"), "args": c.get("arguments"),
+                         "ok": next((r.get("ok") for r in results[i:i + 1]), None)}
+                        for i, c in enumerate(calls[:3])]
+        rec["action"] = results
+        ok_all = all(r.get("ok") for r in results) if results else False
+        # 结果汇报：桌面上有哪些软件要动态说名字，其余用固定短句
+        rep = ""
+        for c, r in zip(calls[:3], results):
+            if not r.get("ok"):
+                rep = "这个没做成，等会儿再试一次吧。"
+                break
+            nm = c.get("name")
+            if nm == "desktop_apps":
+                rep = fastcore.desktop_reply(r.get("apps") or [])
+            elif nm == "list_windows":
+                rep = f"现在开着{len(r.get('windows') or [])}个窗口。"
+            elif nm in ("open_app", "open_url", "settings"):
+                rep = fastcore.quick_reply({"kind": nm if nm != "settings" else "settings"})
+        if not rep:
+            rep = "弄好了。" if ok_all else "这个没做成，等会儿再试一次吧。"
+        now = time.time()
+        rec["t_ack"] = rec.get("t_ack") or 0
+        if first_audio["played"] == 0:
+            first_audio["t"] = round((now - t_heard) * 1000)
+            first_audio["played"] = 1
+            first_audio["sent_t"] = first_audio["t"]
+        if not self.quiet:
+            self._say_metric(rep)
+        rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
+        rec["t_actionable"] = round((now - t_heard) * 1000)
+        rec["t_action"] = round((time.time() - t0) * 1000)
+        rec["sentences_played"] = first_audio["played"]
         self._metric(rec)
         self.set_state("listen")
         return rec
