@@ -47,7 +47,8 @@
 | 换模型/换服务商/预算 | `[llm]` | `model = "glm-5.3-flash"`、`budget_s = 3.5`、`think_after_s = 1.3`、`think_max_s = 2.2`、`tools = true`（关掉就纯聊天不动手） |
 | 等你说完的静音时长 | `[audio]` | `silence_s = 0.9`（停顿多就调到 1.0–1.2） |
 | 换音色/语速 | `[voice]` + 重跑 `tts_prerender.py --force` | `fixed_voice = "zh-CN-YunxiNeural"` |
-| 麦克风灵敏度 | `[audio]` | 环境吵就 `threshold = 0.02` |
+| 麦克风灵敏度 | `[audio]` | 环境吵就 `threshold = 0.02`、`noise_mult = 3.0`、`vad_mode = 3`（0 宽松/3 严格） |
+| 一句最长多久必须收 | `[audio]` | `max_utt_s = 20.0`（背景音乐一直响时，超过就强制收句去识别，不会卡死） |
 | 下载目录/大小上限/是否二次确认 | `[ops]` | `download_dir = "D:/Downloads/VoicePilot"` |
 | 硬件端口/关掉硬件 | `[esp32]` | `port = "COM9"`、`enabled = false` |
 
@@ -58,6 +59,8 @@
 | 现象 | 处理 |
 |---|---|
 | 喊 Hey Buddy 没反应 | 看窗口有没有 `[ignored·未唤醒]`：有说明识别到了但没匹配唤醒词，再喊清楚一点；没有说明麦克风没声音，检查系统默认输入设备 / `threshold` |
+| 说「安静」后再喊 Hey Buddy 仍不回话 | 已修：现在安静时会同时清掉 awake，喊 Hey Buddy 或按 FLASH 键即可恢复；跑 `python tests/test_wake_flow.py` 验证 |
+| 环境吵（放音乐/风扇）时它老是把噪声当人说话 | 已内置自适应门限 + WebRTC VAD 二次确认（`pip install webrtcvad-wheels`，没装也能跑）；仍误触发就把 `[audio] threshold` 或 `noise_mult` 调大 |
 | 它说话时把自己当成用户 | 播报时门控会自动丢帧；仍误触发时把 `[audio] gate_tail_s` 调到 0.5 |
 | 回复很慢（>2 秒才出声） | 先跑 `python tests/bench_llm.py -n 6` 看是模型服务端慢还是本机慢；服务端抖动时保留 `[llm] budget_s = 3.5`、考虑换 `model` |
 | 话说到一半被截断 | `[audio] silence_s` 从 0.9 调到 1.0–1.2；或说话中间别停太久 |

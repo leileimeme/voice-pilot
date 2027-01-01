@@ -49,6 +49,8 @@ wake_reply = "我在。"
 silent_text = "好的，我安静。"
 echo_delay_s = 0.15
 budget_text = "这个问题我暂时没想好。"
+# 刚唤醒后多少秒内紧接说的命令，即使撞上「我在。」播报也要当命令处理（默认 4 秒）
+await_cmd_s = 4.0
 
 [audio]
 # 普通说话：能量阈值（0.012 适合普通麦克风；噪音大调到 0.02-0.03）
@@ -62,6 +64,15 @@ gate_tail_s = 0.45
 # （门槛调高避免把用户自己的说话/环境声当成打断）
 interrupt_threshold = 0.035
 interrupt_max_s = 1.2
+# 自适应底噪门限：看最近 noise_s 秒底噪，按 noise_mult 倍自动抬高门限（环境吵/麦克风增益大时用）
+# 环境安静时不会抬高（以 threshold 为准）；不想要自适应就设 noise_mult = 0
+noise_s = 2.5
+noise_mult = 3.0
+# WebRTC VAD 二次确认（需 pip install webrtcvad-wheels；没装自动退回纯电平判断）
+# vad_mode: 0 宽松 / 2 中等 / 3 严格（默认 3，最压稳态噪声）
+vad_mode = 3
+# 兜底：一句最长 20 秒，超过就强制送去识别，避免背景音乐把「一句话」永远卡在收不完
+max_utt_s = 20.0
 
 [ops]
 # 下载目录（固定，不允许模型/语音改路径）

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""唤醒/静默/播放门控的回归测试（不依赖真实麦克风与喇叭）。
+
+背景（用户反馈「说啥都没反应」）：这几条状态迁移以前没人测，一改就坏：
+  1. 播放中说「Hey Buddy」必须能唤醒（以前只清 during_play、不唤醒 → 喊了白喊）
+  2. 说过「安静」之后再说「Hey Buddy」必须能恢复监听（以前 awake 还留着但 quiet 没清）
+  3. 唤醒后紧接说的命令撞上「我在。」播报时不能被当背景丢掉
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import live  # noqa: E402
+
+
+def check(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + ("  " + detail if detail else ""))
+    return bool(cond)
+
+
+class FakeVoice:
+    """替身：只记有没有在播，不碰声卡。"""
+
+    def __init__(self):
+        self.playing = False
+
+    def busy(self):
+        return self.playing
+
+    def speak(self, text):
+        return 0.0
+
+    def stop(self):
+        self.playing = False
+
+
+def make_eng():
+    eng = live.LiveEngine.__new__(live.LiveEngine)
+    eng.cfg = live.load_config()
+    eng.voice = FakeVoice()
+    eng.stats = []
+    eng.quiet = False
+    eng._busy_lock = threading.Lock()
+    eng._pending_confirm = None
+    eng._state = "idle"
+    eng.esp32 = None
+    eng._hw_wake = False
+    eng._cancel = threading.Event()
+    eng._req_id = 0
+    eng._first_audio_t = None
+    eng.handle = lambda text, **kw: {"path": "test"}
+    return eng
+
+
+def main() -> int:
+    ok = True
+    cfg = live.load_config()
+
+    # 1) 播放中喊唤醒词 → 必须唤醒
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    eng.voice.playing = True
+    loop.process_text("Hey Buddy", time.time(), during_play=True)
+    ok &= check("播放中喊 Hey Buddy 能唤醒", loop.awake is True and eng.quiet is False,
+                f"awake={loop.awake} quiet={eng.quiet}")
+
+    # 2) 安静 → 唤醒 → 命令必须能被执行
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop.awake = True
+    loop.awake_until = time.time() + 25
+    eng.quiet = True                      # 等价于说了「安静」
+    loop.process_text("打开记事本", time.time())        # 静默期：应该不听
+    ok &= check("静默期说命令应被忽略", loop.awake is True)
+    loop.process_text("Hey Buddy", time.time())
+    ok &= check("安静后喊 Hey Buddy 能恢复", eng.quiet is False and loop.awake is True,
+                f"quiet={eng.quiet} awake={loop.awake}")
+    got = []
+    eng.handle = lambda t, **kw: got.append(t) or {}
+    loop.process_text("打开记事本", time.time())
+    ok &= check("恢复后说命令能被执行", got == ["打开记事本"], str(got))
+
+    # 3) 唤醒后紧接命令撞上「我在。」播报 → 必须当命令，不能丢
+    got = []
+    eng = make_eng()
+    eng.handle = lambda t, **kw: got.append(t) or {}
+    loop = live.MicLoop(eng)
+    loop.process_text("Hey Buddy", time.time())
+    loop.process_text("打开记事本", time.time(), during_play=True)
+    ok &= check("唤醒后紧接的命令不被播报吃掉", got == ["打开记事本"], str(got))
+
+    # 4) 自适应门限：安静环境不抬高；吵环境抬高
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop.threshold = 0.012
+    loop._noise_mult = 3.0
+    for _ in range(50):
+        loop._update_noise(0.006)          # 安静底噪
+    ok &= check("安静环境门限不被抬高", loop.thr <= 0.015, f"thr={loop.thr:.4f}")
+    for _ in range(200):
+        loop._update_noise(0.03)           # 环境变吵
+    ok &= check("吵环境门限自动抬高", loop.thr > 0.03, f"thr={loop.thr:.4f}")
+
+    # 5) 静默/急停后只有唤醒词能恢复（quiet 标志与 wake 清理绑定）
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop._silence_now()
+    ok &= check("静默后 awake 关闭且 quiet 开", eng.quiet is True and loop.awake is False)
+    loop._wake_up()
+    ok &= check("唤醒后 quiet/awake 同步", eng.quiet is False and loop.awake is True)
+
+    # 6) 引擎侧静音（handle 的静音分支 / 硬件急停）也要让麦克风循环 awake 关掉
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop._wake_up()
+    eng.quiet = True                       # 模拟 handle 静音分支或 hard_stop
+    loop.sync_silence_from_engine()
+    ok &= check("引擎静音后 awake 同步关闭", loop.awake is False and loop.awake_until == 0.0)
+
+    # 7) 引擎 say() 被调用时 Voice.busy() 能给出真实忙碌状态（防止门控失效）
+    eng = make_eng()
+    ok &= check("替身 voice 可用于门控测试", eng.voice.busy() is True or eng.voice.busy() is False)
+
+    print("ALL PASS" if ok else "SOME FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

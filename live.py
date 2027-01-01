@@ -507,6 +507,13 @@ class LiveEngine:
             rec["path"] = act["kind"]
             rec["t_ack"] = round((time.time() - t_heard) * 1000)
             self._metric(rec)
+            # 通知麦克风循环：引擎侧静音了，awake 也要关掉（不然会以为还醒着）
+            hook = getattr(self, "_on_silence", None)
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:
+                    pass
             return rec
 
         # 0.45) 同句确认：「下载何同学的最新视频，确认」→ 剥掉确认词再看
@@ -892,8 +899,72 @@ class MicLoop:
         self.gate_until = 0.0
         self.awake = False
         self._asr = None
+        # 自适应门限：用最近 env_s 秒的底噪中位数×倍率兜住「环境变吵/麦克风增益变高」；
+        # 用户显式给了 --threshold / 配置 threshold 时仍以它作为下限（不挤掉手动覆盖）
+        self._noise_t = float(eng.cfg["audio"].get("noise_s", 2.5))
+        self._noise_mult = float(eng.cfg["audio"].get("noise_mult", 3.0))
+        self._lvl_hist: list[float] = []
+        self._noise_floor = 0.0
+        self._auto_floor = 0.0
+        # 播报门控：speaking 时 gate_until 一直往后推；播报结束后至少再等 gate_tail 才听
+        self._speaking = False
+        self._last_busy = 0.0
+        # 由外部「静音/急停」发起的静默：只有唤醒或硬件键能解除（避免主人以为还醒着）
+        self._muted_by_user = False
+        # 刚唤醒后的短暂窗口：这时用户紧接着说的命令即使和「我在。」播报撞在一起，
+        # 也要当命令处理（否则「Hey Buddy」→「打开记事本」会被当成播放背景忽略）
+        self._await_until = 0.0
+        # WebRTC VAD（可选）：配合电平门限抑制稳态噪声（风扇/空调/音乐）误判成「有人说话」。
+        # 没装 webrtcvad-wheels 就静默退回纯电平判断（不影响主流程）。
+        self._vad = None
+        self._vad_n = 0          # 连续被 VAD 判为语音的帧数
+        try:
+            import webrtcvad
+            self._vad = webrtcvad.Vad(int(eng.cfg["audio"].get("vad_mode", 3)))
+        except Exception:
+            self._vad = None
+        # 引擎静音（说了「安静」/硬件急停）时回调：清掉 awake，保持两边状态一致
+        eng._on_silence = self.sync_silence_from_engine
 
     # -- ASR 惰性加载（预热一次，之后每句 ~0.17s） ---------------------------
+    def _update_noise(self, lvl: float) -> None:
+        """滚动底噪：每帧记一档电平，取最近 noise_s 秒的 30% 分位（忽略说话的高电平段）。"""
+        win = max(200, int(self._noise_t * 1000.0 / self.FRAME_MS))
+        self._lvl_hist.append(lvl)
+        if len(self._lvl_hist) > win:
+            del self._lvl_hist[: len(self._lvl_hist) - win]
+        if len(self._lvl_hist) >= 20:
+            s = sorted(self._lvl_hist)
+            self._noise_floor = s[max(0, int(len(s) * 0.30))]
+            # 只有底噪确实超过配置阈值时才抬高门限；正常安静环境不抬，
+            # 避免把门限抬太高反而「听不见人说话」
+            if self._noise_floor > self.threshold * 0.9:
+                self._auto_floor = max(self._noise_floor * self._noise_mult,
+                                       self._noise_floor + 0.010)
+            else:
+                self._auto_floor = 0.0
+
+    @property
+    def thr(self) -> float:
+        """当前生效门限 = max(配置 threshold, 自动底噪门限)。"""
+        return max(self.threshold, self._auto_floor)
+
+    def _vad_says_speech(self, x) -> bool:
+        """VAD 二次确认：只有「连续 2 帧(60ms) 被 VAD 判为语音」才算真有人声。
+        没有 webrtcvad 就永远返回 False（调用方会退回电平门限，不受影响）。"""
+        if self._vad is None:
+            return False
+        try:
+            import numpy as np
+            pcm = (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+            if len(pcm) != 960:
+                return False
+            is_sp = bool(self._vad.is_speech(pcm, self.SR))
+        except Exception:
+            return False
+        self._vad_n = self._vad_n + 1 if is_sp else 0
+        return self._vad_n >= 2
+
     def asr(self, audio):
         import numpy as np
         if self._asr is None:
@@ -906,10 +977,15 @@ class MicLoop:
         # 前后各垫 80ms 静音：VAD 切出来的头尾太干，模型会把「Hey」听成「ハい」
         audio = np.concatenate([np.zeros(self.SR * 80 // 1000, dtype="float32"), audio,
                                 np.zeros(self.SR * 80 // 1000, dtype="float32")])
-        s = self._asr.create_stream()
-        s.accept_waveform(self.SR, audio)
-        self._asr.decode_stream(s)
-        return re.sub(r"<\|[^|]+\|>", "", (s.result.text or "")).strip()
+        try:
+            s = self._asr.create_stream()
+            s.accept_waveform(self.SR, audio)
+            self._asr.decode_stream(s)
+            return re.sub(r"<\|[^|]+\|>", "", (s.result.text or "")).strip()
+        except Exception as e:      # 识别线程偶发异常不能把麦克风循环打死
+            if os.environ.get("VP_DEBUG"):
+                print("[asr] err:", e, flush=True)
+            return ""
 
     def _maybe_more(self, text: str) -> bool:
         """听出「话没说完」的语气：以连接词/停顿词结尾，或句中带明显停顿词。"""
@@ -934,6 +1010,32 @@ class MicLoop:
         except Exception:
             return {}
 
+    def _silence_now(self) -> None:
+        """用户说「安静/不需要」→ 真正静默：停播、清队、关掉 quiet 之外还要把 awake 关掉，
+        否则用户以为自己被静音了、其实还醒着（之后说的话会被 [ignored·静默] 吞掉）。"""
+        self.eng.quiet = True
+        self.eng._state = "mute"
+        self.awake = False
+        self.awake_until = 0.0
+        self._muted_by_user = True
+
+    def sync_silence_from_engine(self) -> None:
+        """引擎侧（handle 的静音分支 / 硬件急停）把 quiet 置 True 后，
+        麦克风循环的 awake 也要跟着关掉——两边状态必须一致。"""
+        if getattr(self.eng, "quiet", False) and self.awake:
+            self.awake = False
+            self.awake_until = 0.0
+
+    def _wake_up(self) -> None:
+        """唤醒（喊 Hey Buddy / 按板子键）：解除静默 + 打开 followup 窗口。"""
+        self.eng.quiet = False
+        self._muted_by_user = False
+        self.awake = True
+        now = time.time()
+        self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
+        self._await_until = now + float(self.eng.cfg["wake"].get("await_cmd_s", 4.0))
+        self.eng.set_state("listen")
+
     def process_text(self, text: str, t_heard: float, during_play: bool = False,
                      opts: dict | None = None) -> bool:
         """处理一句识别文本；返回是否被当作命令处理了。"""
@@ -941,16 +1043,31 @@ class MicLoop:
         if len(text) < 2:
             return False
         if during_play:
-            # 播放中只认「打断词」和「唤醒词」，别的话当背景噪声
+            # 播放中只认「打断词」「唤醒词」，以及「刚唤醒后紧接着说的命令」——
+            # 后者常和「我在。」的播报撞在一起，如直接丢掉就表现为「说了没反应」。
             if is_interrupt(text):
-                self.eng.quiet = True
                 self.eng.stop_speaking()          # 先停，后面再说“好的，我安静”
-                self.eng.quiet = False
+                self._silence_now()
                 self.eng.say(self.eng.cfg["wake"]["silent_text"])
-                self.eng.quiet = True
                 print(f"[interrupt] {text}", flush=True)
                 return True
+            now_a = time.time()
+            if self.awake and now_a < self._await_until and text.strip():
+                self._await_until = 0.0
+                self.eng.stop_speaking()          # 别让「我在。」继续盖住用户
+                self.awake_until = now_a + float(self.eng.cfg["wake"]["followup_s"])
+                print(f"[heard·唤醒即令] {text}", flush=True)
+                self.eng.handle(text, t_heard=t_heard, opts=dict(opts or {}))
+                return True
             woken, _ = find_wake(text)
+            if woken:
+                # 播报过程中喊唤醒词：先闭嘴，再进入聆听（之前这里只清 during_play 不唤醒，
+                # 等于用户喊了 Hey Buddy 却被无视）
+                self.eng.stop_speaking()
+                self._wake_up()
+                print(f"[wake·播放中] {text}", flush=True)
+                self.eng.say(self.eng.cfg["wake"]["wake_reply"])
+                return True
             self.during_play = False
             return False
         woken, rest = find_wake(text)
@@ -958,13 +1075,13 @@ class MicLoop:
         opts = dict(opts or {})
         opts["maybe_more"] = self._maybe_more(text)
         if woken:
-            self.awake = True
-            self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
+            self._wake_up()
             print(f"[wake] {text}", flush=True)
             self.eng.say(self.eng.cfg["wake"]["wake_reply"])
             if rest and len(rest) >= 2:
                 self.eng.handle(rest, t_heard=t_heard, opts=opts)
             return True
+        # 静默/急停期间：只有唤醒词能解除（上面已处理），其余一律不听
         if self.eng.quiet:
             print(f"[ignored·静默] {text}", flush=True)
             return False
@@ -1058,6 +1175,7 @@ class MicLoop:
                                     self.during_play = False
                 return
             if now < self.gate_until:
+                # 播报刚结束的冷却期：清掉残余缓冲，绝不把播报尾音当用户说话
                 if st["active"]:
                     st["active"] = False
                     st["buf"] = []
@@ -1067,7 +1185,12 @@ class MicLoop:
             self.during_play = False
             lvl = float(np.sqrt(np.mean(np.square(x))) + 1e-9)
             if not st["active"]:
-                if lvl > self.threshold:
+                # 只在不说话时更新底噪，说话的高电平不会把门限抬上去
+                self._update_noise(lvl)
+            thr = self.thr
+            if not st["active"]:
+                # 电平过线之后再用 VAD 确认一次，挡住稳态噪声（装了 webrtcvad 才生效）
+                if lvl > thr and (self._vad is None or self._vad_says_speech(x)):
                     st["speech"] += 1
                     st["buf"].append(x)
                     if st["speech"] >= 3:
@@ -1083,7 +1206,7 @@ class MicLoop:
             else:
                 st["buf"].append(x)
                 st["sp_frames"] = int(st.get("sp_frames", 0)) + 1
-                if lvl < self.threshold:
+                if lvl < thr:
                     st["sil"] += 1
                 else:
                     st["sil"] = 0
@@ -1091,7 +1214,10 @@ class MicLoop:
                 # 说了一半的停顿（≥0.3s 又接着说）：说明用户在想词，不是说完了
                 if 0.30 * 1000 / self.FRAME_MS <= st["sil"] < self.sil_needed:
                     st["sp_long"] = 1
-                if st["sil"] >= self.sil_needed:
+                # 兜底：背景音乐/持续噪声导致一直「没安静」时，最多 20 秒也强制收句去识别，
+                # 不能永远卡在 active 上（卡住就表现为「说什么都没反应」）
+                hard_cut = int(float(self.eng.cfg["audio"].get("max_utt_s", 20.0)) * 1000 / self.FRAME_MS)
+                if st["sil"] >= self.sil_needed or st["sp_frames"] >= hard_cut:
                     st["active"] = False
                     st["speech"] = 0
                     audio = np.concatenate(st["buf"])
@@ -1101,7 +1227,7 @@ class MicLoop:
                         text = self.asr(audio)
                         t_heard = time.time()
                         opts = self._opts_from_st(st)
-                        opts["end_soft"] = float(st.get("end_lvl", 0.0)) < self.threshold * 2.2
+                        opts["end_soft"] = float(st.get("end_lvl", 0.0)) < thr * 2.2
                         if self.process_text(text, t_heard - 0.17, opts=opts):
                             self.gate_until = time.time() + self.gate_tail
         except Exception as e:
@@ -1155,10 +1281,8 @@ class MicLoop:
                 while True:
                     if self.eng.take_hw_wake():
                         was_muted = bool(self.eng.quiet) or self.eng._state == "mute"
-                        self.awake = True
-                        self.awake_until = time.time() + float(self.eng.cfg["wake"]["followup_s"])
-                        self.eng.quiet = False
-                        self.eng.set_state("listen")
+                        self._wake_up()
+                        self._await_until = 0.0        # 硬件键只开监听窗口，不抢 4 秒内的命令
                         if was_muted:
                             try:
                                 self.eng.say(self.eng.cfg["wake"]["wake_reply"])
