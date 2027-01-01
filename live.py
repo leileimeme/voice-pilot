@@ -95,7 +95,7 @@ SYSTEM_PROMPT_TOOLS = (
     "用户要你操作电脑（打开软件/网页、搜索、按键、输入文字、点击、看桌面软件、调音量、列窗口）时，"
     "必须直接调用工具真的去做，不要只回答“好的，我来帮你打开…”这类话，不要反问，不要讲步骤。"
     "用户让你「看一下/查一下」某个软件或屏幕里的内容（有没有未读消息、页面上写了什么、现在是什么界面）时，"
-    "优先调 look_window（拿到控件编号清单，再要点击某个就 click(ref=编号) 或 click(ref=编号) 前先看清单）；"
+    "优先调 look_window 拿控件编号清单；要点击清单里的控件必须 click(ref=对应编号)，不要自己换算或猜坐标；"
     "要看具体文字内容调 read_window_text；"
     "look_window 读不到（网页/画布里）才调 read_screen（question 写清要看什么，window 写软件名）。"
     "拿到返回的文字结果后再回答——不要只列窗口标题就说过看不到。"
@@ -932,7 +932,7 @@ class LiveEngine:
                     self._dbg("tool", nm, args, r)
             all_results.extend(results)
             for i, r in enumerate(results):
-                content = json.dumps(r, ensure_ascii=False)[:1500]
+                content = fastcore.model_tool_content(r)
                 msgs.append({"role": "tool", "tool_call_id": f"call_{len(all_results) - len(results) + i}",
                              "content": content})
             # 让模型看结果：要么再调工具，要么直接回答

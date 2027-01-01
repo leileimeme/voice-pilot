@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -302,9 +303,9 @@ TOOL_SCHEMA = [
             "max_items": {"type": "integer", "description": "最多返回几个控件，默认 30"}},
             "required": ["window"]}}},
     {"type": "function", "function": {
-        "name": "click", "description": "点击鼠标左键：优先用 look_window 返回的编号 ref；没有编号才用屏幕坐标 (x,y)",
+        "name": "click", "description": "点击鼠标左键。点 look_window 清单里的控件必须传 ref=编号（不要自己换算坐标）；只有看屏幕后要点击非控件位置才传 x,y",
         "parameters": {"type": "object", "properties": {
-            "ref": {"type": "string", "description": "look_window 清单里的编号，如 '3'"},
+            "ref": {"type": "string", "description": "look_window 清单里的编号，如 '14'（点文件菜单就用清单里文件对应的编号）"},
             "x": {"type": "integer"}, "y": {"type": "integer"}}}}},
     {"type": "function", "function": {
         "name": "list_windows", "description": "列出当前打开的窗口（标题和位置）",
@@ -578,6 +579,21 @@ def look_window(window: str = "", max_items: int = 30) -> dict:
         return r
     except Exception as e:
         return {"ok": False, "error": str(e)[:160], "items": [], "text": ""}
+
+
+def model_tool_content(r) -> str:
+    """把工具结果压成给模型看的一段 JSON（<=1500 字）。
+
+    look_window 特殊处理：items 原始坐标表会占满 1500 字、把后面模型真正要读的
+    [编号] 名字 清单（text）挤掉 → 模型拿不到编号只好猜坐标点空（实测 (180,120) 点偏）。
+    所以只回 text 精简版。
+    """
+    if isinstance(r, dict) and r.get("tool") == "look_window":
+        return json.dumps({
+            "ok": r.get("ok"), "window": r.get("window"), "count": r.get("count"),
+            "text": (r.get("text") or "")[:1200], "error": r.get("error"),
+        }, ensure_ascii=False)
+    return json.dumps(r, ensure_ascii=False)[:1500]
 
 
 # 哪些工具「只读、不该被 promise_action 当动作」——不发命令，仅信息
