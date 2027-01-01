@@ -242,6 +242,11 @@ def _templatize(steps: list, slots: dict) -> list:
     return out
 
 
+_INTENT_WORDS = ("打开", "开一下", "启动", "运行", "搜索", "搜一下", "查一下", "查找", "看看", "看一下",
+                 "输入", "写", "发给", "播放", "放一下", "下载", "点击", "点一下", "按", "关闭", "关掉",
+                 "截图", "读", "列出", "设置", "调", "找", "关")
+
+
 def learn(text: str, steps: list, reply: str = "") -> dict | None:
     """把一次成功的「大模型步骤」学成技能。只学有实际动作的（>=1 步），
     已有同骨架（相似度 >=0.9）就更新步骤、保留 hits。
@@ -250,6 +255,15 @@ def learn(text: str, steps: list, reply: str = "") -> dict | None:
     """
     steps = [s for s in (steps or []) if s.get("tool")]
     if not steps or not text:
+        return None
+    # 闲聊/问答不算「技能」：像「今天天气怎么样」这种被模型绕去搜网页读了天气，
+    # 存成技能后每次都被本地重放（开浏览器 + 读屏，7 秒+），以后直接问模型更快。
+    raw = text or ""
+    if not any(w in raw for w in _INTENT_WORDS):
+        return None
+    # 只读型工具（read_screen / read_window_text / look_window / list_windows）单独组合也不算操作技能
+    if all(s.get("tool") in ("read_screen", "read_window_text", "look_window", "list_windows",
+                             "get_screen_info", "search") for s in steps):
         return None
     skel, slots = _extract_slots(text)
     keys = list(slots.keys())

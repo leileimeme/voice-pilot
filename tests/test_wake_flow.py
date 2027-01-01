@@ -128,6 +128,29 @@ def main() -> int:
     eng = make_eng()
     ok &= check("替身 voice 可用于门控测试", eng.voice.busy() is True or eng.voice.busy() is False)
 
+    # 8) 中文同音唤醒：ASR 把 "Hey Buddy" 听成 黑巴迪/海巴迪/黑8D 等（实测旧正则全漏 → 满屏未唤醒）
+    for s in ("黑巴迪", "嘿巴迪", "嗨巴迪", "海巴迪", "黑八弟", "黑巴蒂", "黑8D", "黑8d",
+              "黑，巴迪", "嘿 buddy", "Ai buddy", "喂巴迪"):
+        ok &= check(f"中文同音唤醒 {s}", live.find_wake(s)[0] is True)
+    ok &= check("同句命令保留：嘿巴迪，打开记事本",
+                live.find_wake("嘿巴迪，打开记事本") == (True, "打开记事本"))
+    ok &= check("同句命令保留：黑8D打开记事本",
+                live.find_wake("黑8D打开记事本") == (True, "打开记事本"))
+    # 9) 误唤醒：跨词三音节（爱摆地摊=ai-bai-di / 海北堤=hai-bei-di / 黑白帝）绝不能唤醒
+    for s in ("爱摆地摊", "海北堤", "爱把地摊摆好", "黑白帝", "黑屏了", "海底捞", "黑名单",
+              "还不懂", "把那个黑的东西关掉", "孩子", "嘿，你好", "飞吧", "打开记事本"):
+        ok &= check(f"不误唤醒 {s}", live.find_wake(s)[0] is False)
+    # 10) 中文同音唤醒走完整麦克风逻辑（awake 必须置 True）
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop.process_text("黑巴迪", time.time())
+    ok &= check("听到黑巴迪 → awake", loop.awake is True and eng.quiet is False)
+    # 11) 未唤醒提示：听到话但没唤醒 → 统计到了提示分支，不崩
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    r = loop.process_text("今天天气怎么样", time.time())
+    ok &= check("未唤醒时返回 False 且不执行", r is False)
+
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 

@@ -306,7 +306,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
 # ハいバディ / ヘイバディ / Hey, bud …），这里先把字压成紧凑串再宽松匹配。
 # ---------------------------------------------------------------------------
 _WAKE_COMPACT = re.compile(
-    r"(?:hey|hei|hai|he|嘿|嗨|黑|ハイ|ヘイ|へい|ヘ|ハ)[yiｙいー]?"
+    r"^(?:hey|hei|hai|he|嘿|嗨|黑|喂|威|ハイ|ヘイ|へい|ヘ|ハ)[yiｙいー]?"
     r"[,，。.、!！]?"
     r"(?:buddy|buddi|bodydy|bodyd|body|budd|baddy|baddi|bady|badi|bad|bud|バディ|バデ|バダ|バdy|ばで)"
     r"|^(?:buddy|budd|bud|baddy|badi|bady|body|バディ|バデ)", re.I)
@@ -323,15 +323,97 @@ def _compact(text: str) -> tuple[str, list[int]]:
     return "".join(out), idx
 
 
+# --- 拼音兜底：ASR 常把 "Hey Buddy" 听成中文同音字（黑巴迪 / 嘿巴迪 / 嗨巴蒂 / 黑八弟 / 黑8D…），
+# 上面那条英文字面正则一个都认不出（实测「黑巴迪」「海巴迪」「黑8D」全部漏判 →
+# 满屏 [ignored·未唤醒]）。这里把汉字转无声调拼音，按「hei/hai/he + ba/bo/bu + di/ti/de」
+# 三音节宽松匹配，只认整组三音节，避免「黑屏」「海底」这类日常词误唤醒。
+_WAKE_PY_HEADS = {"hei", "hai", "he", "wei"}
+_WAKE_PY_BA = {"ba", "bo", "bu"}
+_WAKE_PY_TAIL = {"di", "ti", "de", "d", "dy", "dyi"}
+_WAKE_LAT_BUD = re.compile(r"^(?:buddy|buddi|budd|bud|body|baddy|baddi|bad|badi|bady)", re.I)
+_WAKE_LAT_HEAD = re.compile(r"^(?:hey|hei|hai|he|ei|ai|a)", re.I)
+
+
+def _pinyin_tokens(c: str, idx: list[int]):
+    """把紧凑串切成 (原串起, 原串止, 规范化音, 是否汉字)。
+    汉字 -> 无声调拼音；连续字母/数字 -> 小写原样。没有 pypinyin 返回 []。"""
+    try:
+        from pypinyin import lazy_pinyin, Style
+    except Exception:
+        return []
+
+    def _cjk(ch: str) -> bool:
+        return "\u4e00" <= ch <= "\u9fff"
+
+    out: list[tuple[int, int, str, bool]] = []
+    i = 0
+    while i < len(c):
+        ch = c[i]
+        if _cjk(ch):
+            try:
+                py = lazy_pinyin(ch, style=Style.NORMAL)
+            except Exception:
+                py = []
+            p = (py[0].lower() if py else "")
+            if p and p.isalnum():
+                out.append((idx[i], idx[i] + 1, p, True))
+            i += 1
+        else:
+            j = i
+            while j < len(c) and not _cjk(c[j]):
+                j += 1
+            out.append((idx[i], idx[j - 1] + 1, c[i:j].lower(), False))
+            i = j
+    return out
+
+
+def _wake_end_pinyin(c: str, idx: list[int]) -> int | None:
+    """拼音通道：返回唤醒词结束处（原串下标+1）；没匹配到返回 None。
+    只在句首（第 0 个音节）匹配：唤醒词是叫人开口的，句中出现多半是「爱摆地摊(ai-bai-di)」
+    「海北堤(hai-bei-di)」这类跨词误中；句首放行则「嘿巴迪，打开记事本」这类同句命令照常。"""
+    toks = _pinyin_tokens(c, idx)
+    n = len(toks)
+    if n == 0:
+        return None
+    _, e1, w1, cjk1 = toks[0]
+    if cjk1:
+        if w1 not in _WAKE_PY_HEADS or n < 2:
+            return None
+        _, e2, w2, cjk2 = toks[1]
+        if not cjk2:
+            # 「嘿 buddy」「黑8D」「黑 8D」
+            if _WAKE_LAT_BUD.match(w2) or re.match(r"^8d*$", w2):
+                return e2
+        elif w2 in _WAKE_PY_BA and n >= 3:
+            _, e3, w3, cjk3 = toks[2]
+            if cjk3 and w3 in _WAKE_PY_TAIL:
+                return e3
+            if not cjk3 and _WAKE_LAT_BUD.match(w3):
+                return e3
+    else:
+        # 纯拉丁：「a buddy」「ai buddy」「hey buddy」中正则没覆盖的（如单字母 a）
+        m = _WAKE_LAT_HEAD.match(w1)
+        if m and m.end() < len(w1) and _WAKE_LAT_BUD.match(w1[m.end():]):
+            return e1
+        if w1 in ("a", "ai", "ei") and n >= 2:
+            _, e2, w2, _ = toks[1]
+            if _WAKE_LAT_BUD.match(w2):
+                return e2
+    return None
+
+
 def find_wake(text: str) -> tuple[bool, str]:
     """返回 (是否含唤醒词, 唤醒词后面的命令文本)。"""
     t = (text or "").strip()
     c, idx = _compact(t)
     m = _WAKE_COMPACT.search(c)
-    if not m:
-        return False, ""
-    # 映射回原串：唤醒词结束位置 = 匹配到的最后一个字在原串的下标 + 1
-    end = idx[m.end() - 1] + 1
+    if m:
+        # 映射回原串：唤醒词结束位置 = 匹配到的最后一个字在原串的下标 + 1
+        end = idx[m.end() - 1] + 1
+    else:
+        end = _wake_end_pinyin(c, idx)
+        if end is None:
+            return False, ""
     rest = t[end:].lstrip("，。,.、!！?？:： ")
     return True, rest
 
@@ -383,6 +465,16 @@ class LiveEngine:
 
     def _hw_status(self, name: str) -> None:
         pass
+
+    def flash_unwake(self) -> None:
+        """听到人说话但没唤醒：让板子快闪一下（=我听见了，但得先叫醒我）。
+        没接板子就什么都不做；不依赖板子返回，出错也不影响主流程。"""
+        try:
+            if self.esp32 is not None and (self._state or "idle") == "idle":
+                self.esp32.state("err")
+                threading.Timer(0.25, lambda: self.set_state("idle")).start()
+        except Exception:
+            pass
 
     def hard_stop(self) -> None:
         """物理急停键：不经过 ASR，直接停播 + 静默。"""
@@ -1115,6 +1207,18 @@ class MicLoop:
         self._vad_n = self._vad_n + 1 if is_sp else 0
         return self._vad_n >= 2
 
+    def prewarm_asr(self) -> bool:
+        """提前把 SenseVoice 模型加载+跑一遍静音：第一句不再卡 1.8 秒（实测冷启动 1782ms，热态 54ms）。
+        启动时后台线程调；失败不影响主流程（asr() 里还会再惰性加载）。"""
+        if self._asr is not None:
+            return True
+        try:
+            import numpy as np
+            self.asr(np.zeros(self.SR // 2, dtype="float32"))
+            return self._asr is not None
+        except Exception:
+            return False
+
     def asr(self, audio):
         import numpy as np
         if self._asr is None:
@@ -1246,7 +1350,19 @@ class MicLoop:
             print(f"[heard] {text}", flush=True)
             self.eng.handle(text, t_heard=t_heard, opts=opts)
             return True
-        print(f"[ignored·未唤醒] {text}", flush=True)
+        # 未唤醒：不再冷冰冰一句「ignored」；告诉用户「我听见了，但得先叫醒我」。
+        # 同一句重复只提示第一次（避免 10 分钟后还满屏刷）；ESP 板子闪一下提示「听见了但没醒」。
+        _now = time.time()
+        _last = getattr(self, "_unwake_note_t", 0.0)
+        if _now - _last > 8.0:
+            self._unwake_note_t = _now
+            print(f"[没唤醒·听见了] {text} —— 先喊一声「Hey Buddy」（或按板子 FLASH 键）再说话", flush=True)
+        else:
+            print(f"[ignored·未唤醒] {text}", flush=True)
+        try:
+            self.eng.flash_unwake()
+        except Exception:
+            pass
         return False
 
     def feed(self, frames: list, t_base: float | None = None) -> list[str]:
@@ -1423,6 +1539,16 @@ class MicLoop:
         import numpy as np
         import sounddevice as sd
         print(f"[live] 监听中（阈值 {self.threshold}，先喊 Hey Buddy）…", flush=True)
+        print("[live] 提示：先喊「Hey Buddy」（嘿巴迪/黑巴迪也能听懂）；听到「我在。」后直接说要干什么。", flush=True)
+        try:
+            from pypinyin import lazy_pinyin as _lp  # noqa: F401
+        except Exception:
+            print("[live] ⚠ 缺 pypinyin：中文同音唤醒词（嘿巴迪/黑巴迪/黑8D）识别不了，只认 Hey Buddy。"
+                  "请跑 pip install pypinyin", flush=True)
+        # 后台预热 ASR：不等第一句话才加载模型（实测首句 ASR 冷启动 1.8s → 热态 50ms）
+        warm = threading.Thread(target=self.prewarm_asr, daemon=True, name="vp-asr-warm")
+        warm.start()
+        warm.join(timeout=8.0)   # 等预热完再播「准备好了」：播完即可用，不再首句慢 1.8s
         self.eng.say("语音助手准备好了，喊我 Hey Buddy。")
         self.during_play = False
         st = {"buf": [], "active": False, "sil": 0, "speech": 0,
@@ -1510,6 +1636,9 @@ def simulate(eng: LiveEngine, wavs: list[str]) -> None:
             n2 = int(len(x) * loop.SR / rate)
             x = np.interp(np.linspace(0, len(x) - 1, n2), np.arange(len(x)), x).astype("float32")
         frames = [x[i:i + loop.FRAME] for i in range(0, len(x), loop.FRAME)]
+        # 尾部补足静音帧：feed() 要连续 sil_needed(0.9s) 的安静才收句，
+        # 录音文件结尾常常是紧跟着的语音尾音，不补就会「一句都没识别到」（--simulate 静默失效）
+        frames += [np.zeros(loop.FRAME, dtype="float32")] * (loop.sil_needed + 4)
         print(f"--- {Path(w).name} ({len(x) / loop.SR:.2f}s) ---", flush=True)
         treated = loop.feed(frames)
         if treated:

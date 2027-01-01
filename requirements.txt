@@ -9,6 +9,7 @@ pycaw
 yt-dlp          # optional: higher quality bilibili downloads (needs ffmpeg)
 edge-tts        # optional: only for tts_prerender.py (offline phrase cache)
 webrtcvad-wheels  # optional: WebRTC VAD 二次确认（降噪/防误触发）；missing -> 退回纯电平门限
+pypinyin>=0.50    # required for Chinese wake-word matching (黑巴迪/海巴迪/黑8D...); missing -> Chinese "Hey Buddy" mishears no longer wake (English only)
 
 # 可选：ESP8266 硬件桥（急停键/状态灯/唤醒键）
 pyserial>=3.5   # optional: vp_esp32 serial bridge; missing -> hardware skipped with a message

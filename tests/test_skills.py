@@ -63,6 +63,24 @@ def main() -> int:
         sid = sm.find("打开微信然后看一下有没有未读的消息")[0]["id"]
         sm.forget(sid)
         ok &= check("forget 可删除", sm.find("打开微信然后看一下有没有未读的消息")[0] is None)
+
+        # 7) 闲聊/问答不能被学成技能（曾把「今天天气怎么样」学成 search+read_screen+open_url，
+        #    之后每次 7~14 秒重放；用户体感「反应很慢」的来源之一）
+        r = sm.learn("今天天气怎么样",
+                     [{"tool": "search", "args": {"q": "今天天气"}},
+                      {"tool": "read_screen", "args": {"question": "天气"}},
+                      {"tool": "open_url", "args": {"url": "https://www.baidu.com/s?wd=今天天气"}}])
+        ok &= check("闲聊不学成技能", r is None and sm.find("今天天气怎么样")[0] is None)
+        r = sm.learn("帮我写一段自我介绍", [{"tool": "search", "args": {"q": "自我介绍"}}])
+        ok &= check("纯搜索问答不学成技能", r is None)
+        r = sm.learn("看看有哪些按钮", [{"tool": "look_window", "args": {"window": "记事本"}}])
+        ok &= check("只读步骤不学成技能", r is None)
+        # 真正的多步操作仍要学（回归别被闸误杀）
+        r = sm.learn("打开记事本然后点一下文件菜单",
+                     [{"tool": "open_app", "args": {"name": "记事本"}},
+                      {"tool": "look_window", "args": {"window": "记事本"}},
+                      {"tool": "click", "args": {"ref": "14"}}])
+        ok &= check("多步操作仍可学", r is not None)
     finally:
         # 还原现场（别把测试学的假技能留给真实使用）
         sm.save(bak)
