@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""「学一次、以后本地跑」的技能记忆回归（不联网、不真的开软件）。
+
+用户诉求：不要为我改一条新指令通路，要让助手像大模型一样理解
+「打开网易云搜歌」这类没见过的指令，第一次问模型想、做；做成后学会，
+下次同类（换歌名/换措辞）本地直接跑，**不再调模型**。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import skills_mem as sm  # noqa: E402
+
+
+def check(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + ("  " + detail if detail else ""))
+    return bool(cond)
+
+
+def main() -> int:
+    ok = True
+    bak = sm.load()
+    try:
+        sm.clear()
+        # 1) 槽位抽取：软件名/站点名留在骨架里，要搜的词抽成槽
+        skel, slots = sm._extract_slots("打开网易云音乐搜周杰伦的歌")
+        ok &= check("槽位 网易云", slots.get("k0") == "周杰伦" and "网易云音乐" in skel, f"{skel} {slots}")
+        skel2, slots2 = sm._extract_slots("帮我打开哔哩哔哩搜索何同学")
+        ok &= check("槽位 百度", slots2.get("k0") == "何同学" and "哔哩哔哩" in skel2, f"{skel2} {slots2}")
+        ok &= check("泛词不当槽", sm._extract_slots("打开网易云音乐搜歌")[1] == {})
+
+        # 2) 学会 → 换歌名命中 → 步骤里的槽位被替换
+        sm.learn("打开网易云音乐搜周杰伦的歌",
+                 [{"tool": "open_app", "args": {"name": "网易云音乐"}},
+                  {"tool": "type_text", "args": {"text": "周杰伦"}},
+                  {"tool": "press_key", "args": {"key": "enter"}}],
+                 reply="网易云打开了，在搜周杰伦的歌。")
+        sk, fill = sm.find("打开网易云音乐搜林俊杰的歌")
+        ok &= check("换歌名命中", sk is not None and fill.get("k0") == "林俊杰", str(fill))
+        steps = sm._fill_steps(sk.get("steps") or [], fill)
+        ok &= check("步骤换词", any(s["args"].get("text") == "林俊杰" for s in steps))
+        ok &= check("回复换词", "林俊杰" in sm.fill_reply(sk, fill))
+        # 3) 不同意图不命中
+        ok &= check("不同意图不命中", sm.find("打开记事本")[0] is None)
+        # 4) 口语变体命中（的/了/看下）
+        sm.learn("打开微信然后看一下有没有未读的消息",
+                 [{"tool": "open_app", "args": {"name": "微信"}},
+                  {"tool": "read_window_text", "args": {"window": "微信"}}])
+        ok &= check("同句命中", sm.find("打开微信然后看一下有没有未读的消息")[0] is not None)
+        ok &= check("口语变体命中", sm.find("打开微信，然后看下有没有未读消息")[0] is not None)
+        # 5) 同意图再学会覆盖、不重复堆
+        n0 = sm.count()
+        sm.learn("打开微信然后看一下有没有未读的消息",
+                 [{"tool": "open_app", "args": {"name": "微信"}},
+                  {"tool": "read_window_text", "args": {"window": "微信"}}])
+        ok &= check("同意图不重复", sm.count() == n0, f"{sm.count()} vs {n0}")
+        # 6) 失败的技能会被忘掉
+        sid = sm.find("打开微信然后看一下有没有未读的消息")[0]["id"]
+        sm.forget(sid)
+        ok &= check("forget 可删除", sm.find("打开微信然后看一下有没有未读的消息")[0] is None)
+    finally:
+        # 还原现场（别把测试学的假技能留给真实使用）
+        sm.save(bak)
+    print("ALL PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

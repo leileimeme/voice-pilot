@@ -530,8 +530,12 @@ def match(text: str) -> dict | None:
         return {"kind": "volume", "value": 20}
 
     # 搜索（优先于「打开站点」：句子里有「搜索/搜/查看」时不只开首页）
+    # 但「打开网易云音乐搜周杰伦」这类「在软件里搜」不是网页搜索——那是软件界面里的操作，
+    # 交给学过的技能/大模型（本地只能开软件，搜不了它的界面）。
     m = re.search(r"(?:搜索|搜一下|搜|查一下|查询)(.+?)(?:的视频|的文章|的账号|的视频?)?$", text or "")
     if m and ("搜" in t or "查" in t):
+        if any(n in t for n in APPS) and not any(s in t for s in SITES):
+            return None
         q = m.group(1).strip("，。 ")
         q = re.sub(r"^(哔哩哔哩|b站|bilibili|百度|谷歌|github)[上里]?(?:的一个|一个|的)?", "", q).strip()
         q = re.sub(r"^的", "", q).strip()
@@ -625,19 +629,83 @@ def promise_action(text: str) -> dict | None:
     return None
 
 
+_OPEN_STATE = {"t": 0.0, "name": "", "before": set()}
+
+
+def _settle_after_open(timeout_s: float = 1.8) -> None:
+    """刚开过软件就输入/按键：等新窗口出现、提到前台并把焦点给它，
+    不然字会打空（实测：open_app 后 20ms 内 type_text，记事本里一个字都没有）。"""
+    st = _OPEN_STATE
+    if not st.get("t") or (time.time() - st["t"]) > 8.0:
+        return
+    try:
+        mod = _mcp_import()
+    except Exception:
+        return
+    name = st.get("name") or ""
+    before = st.get("before") or set()
+    deadline = time.time() + timeout_s
+    w = None
+    while time.time() < deadline:
+        try:
+            ws = mod.list_windows()
+        except Exception:
+            ws = []
+        # 优先「这次新冒出来的窗口」，没有再按标题含软件名找
+        for x in ws:
+            if x.get("hwnd") not in before and name and name in (x.get("title") or ""):
+                w = x
+                break
+        if w is None:
+            for x in ws:
+                if x.get("hwnd") not in before:
+                    w = x
+                    break
+        if w is None and name:
+            # 软件早就开着（open_app 只是把它调到前面）：没有新窗口，也按名字找已有窗口
+            for x in ws:
+                if name in (x.get("title") or ""):
+                    w = x
+                    break
+        if w is not None:
+            break
+        time.sleep(0.08)
+    try:
+        if w is not None:
+            mod.activate_window(w["hwnd"])
+            time.sleep(0.22)
+    except Exception:
+        pass
+    st["t"] = 0.0          # 只等一次，避免后面每次按键都提窗
+
+
 def run_tool(name: str, args: dict, cfg: dict | None = None) -> dict:
     """执行大模型发来的工具调用。安全：只认白名单工具；结果回 ok/error。"""
     t0 = time.time()
     a = args or {}
     try:
+        if name == "open_app":
+            try:
+                _OPEN_STATE["before"] = {x.get("hwnd") for x in _mcp_import().list_windows()}
+            except Exception:
+                _OPEN_STATE["before"] = set()
+            act = open_app_by_name(str(a.get("name", "")))
+            r = run(act) if act is not None else {"ok": False, "error": "找不到这个软件"}
+            _OPEN_STATE["t"] = time.time()
+            _OPEN_STATE["name"] = str(a.get("name", ""))
+            r["tool"] = name
+            return r
         if name == "press_key":
+            _settle_after_open()
             _mcp_import().press_key(str(a.get("key", "enter")), int(a.get("times", 1) or 1))
             return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
         if name == "hotkey":
+            _settle_after_open()
             keys = a.get("keys") or []
             _mcp_import().hotkey([str(k) for k in keys])
             return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
         if name == "type_text":
+            _settle_after_open()
             _mcp_import().type_text(str(a.get("text", "")))
             return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
         if name == "click":

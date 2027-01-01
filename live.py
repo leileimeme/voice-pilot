@@ -593,6 +593,38 @@ class LiveEngine:
             self.set_state("listen")
             return rec
 
+        # 1.6) 学过的技能：以前大模型成功做过的同类事，本地直接做，不再调它（越用越快）
+        try:
+            import skills_mem
+            sk, fill = skills_mem.find(text)
+            if sk is not None and not self.quiet:
+                self.set_state("act")
+                rec["path"] = "skill"
+                rec["skill"] = sk.get("id")
+                results = skills_mem.run(sk, fill, self.cfg)
+                rec["action"] = results
+                ok_all = bool(results) and all(r.get("ok") for r in results)
+                if ok_all:
+                    rep = skills_mem.fill_reply(sk, fill) or "弄好了。"
+                else:
+                    # 步骤失败（软件没开/界面变了）→ 丢掉这条技能，这次退回大模型重做
+                    skills_mem.forget(str(sk.get("id")))
+                    rec["skill_failed"] = True
+                    rec["path"] = "skill-retry"
+                    sk = None
+                if sk is not None:
+                    rec["reply"] = rep[:200]
+                    rec["t_ack"] = round((time.time() - t_heard) * 1000)
+                    rec["t_first_audio"] = rec["t_ack"]
+                    rec["t_actionable"] = rec["t_ack"]
+                    rec["t_action"] = round((time.time() - t0) * 1000)
+                    self._say_metric(rep)
+                    self._metric(rec)
+                    self.set_state("listen")
+                    return rec
+        except Exception as e:
+            rec["skill_error"] = str(e)[:120]
+
         # 1.5) 多步操作（开 B 站→搜博主→最新视频→下载）
         try:
             import voice_ops
@@ -847,6 +879,7 @@ class LiveEngine:
         budget = float(lc.get("budget_s", 3.5))
         deadline = time.time() + max(budget, float(lc.get("tool_budget_s", 12.0)))
         cancel = getattr(self, "_cancel", None)
+        use_skill_learn = bool(lc.get("learn_skills", True))
         # 工具阶段也算「忙」：麦克风来的后续句子先排队，别把模型/工具打断
         self._busy_depth = getattr(self, "_busy_depth", 0) + 1
         try:
@@ -867,6 +900,7 @@ class LiveEngine:
     def _run_tools_inner(self, rec: dict, calls: list, t_heard: float, t0: float,
                          first_audio: dict, text: str, lc: dict, deadline: float,
                          cancel) -> dict:
+        use_skill_learn = bool(lc.get("learn_skills", True))
         msgs: list = [
             {"role": "system", "content": SYSTEM_PROMPT_TOOLS},
             {"role": "user", "content": text},
@@ -878,6 +912,7 @@ class LiveEngine:
             # 占位，下面逐个追加 tool 结果（顺序必须和 tool_calls 对应）
         ]
         all_results: list = []
+        all_steps: list = []          # 按执行顺序记下 {tool, args}（学技能用）
         spoken_any = first_audio["played"] > 0
         pending = calls[:3]
         round_i = 0
@@ -890,6 +925,7 @@ class LiveEngine:
                 args = c.get("arguments") or {}
                 r = fastcore.run_tool(nm, args, self.cfg)
                 results.append(r)
+                all_steps.append({"tool": nm, "args": args})
                 if os.environ.get("VP_DEBUG"):
                     self._dbg("tool", nm, args, r)
             all_results.extend(results)
@@ -935,6 +971,14 @@ class LiveEngine:
         rep = final_text.strip()
         if not rep:
             rep = self._tools_reply(pending or calls[:3], all_results[-len(pending or calls[:3]):], ok_all)
+        # 学会这次的做法：下次同类指令本地直接跑，不用再问模型
+        if ok_all and all_steps and not self.quiet and use_skill_learn:
+            try:
+                import skills_mem
+                if skills_mem.learn(text, all_steps, rep) is not None:
+                    rec["learned"] = True
+            except Exception as e:
+                rec["learn_error"] = str(e)[:80]
         now = time.time()
         rec["t_ack"] = rec.get("t_ack") or 0
         if first_audio["played"] == 0:

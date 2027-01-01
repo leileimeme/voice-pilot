@@ -29,6 +29,9 @@ tool_budget_s = 12.0
 # 看屏幕用的视觉模型（主模型 glm 不收图片）：read_screen 截图后交给它读成文字
 vision_model = "deepseek-v4.1-flash"
 vision_timeout_s = 25.0
+# 技能记忆：新指令第一次让模型拆步骤并做成，成功后存成模板（data/skills.json）；
+# 下次同类指令（换歌名/换措辞）本地直接跑，不再调模型。关掉 = 每次都问模型
+learn_skills = true
 reasoning_effort = "none"
 max_tokens = 60
 temperature = 0.5

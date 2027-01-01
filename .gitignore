@@ -30,3 +30,6 @@ asr/tts_samples/
 *.wav
 !tts_cache/natural/*.wav
 tts_cache/voices_demo/
+
+# 技能记忆（学到的都是本机运行产物，不进仓库）
+data/skills.json
