@@ -157,6 +157,8 @@ def main() -> int:
 
         # C2) 只打了字没按回车 → 也要被推 → 按了 enter 才算 sent
         # 发送前校验是 P0 硬闸：测试里放行（真实校验在 tests/test_send_guard.py 单独测）
+        # 第 6 轮起：内容必须来自用户原话（msg2 里带原文），否则会走「先口头确认」闸门
+        msg2 = "给喳喳喳发个消息说：今天多云转晴"
         live._guard_send = lambda text, need_typed=False: {"ok": True, "title": "微信", "focus_name": "喳喳喳"}
         seq = [
             {"tool_calls": [{"name": "look_window", "arguments": {"window": "微信"}}], "full": ""},
@@ -167,10 +169,10 @@ def main() -> int:
             {"tool_calls": [], "full": "发好了。"},
         ]
         live.llm_stream = _scripted_llm([], seq)
-        rec = {"ts": "t", "text": msg}
+        rec = {"ts": "t", "text": msg2}
         r = eng._run_tools(rec, [{"name": "look_window", "arguments": {"window": "微信"}}],
                            time.time(), time.time(),
-                           {"played": 0, "t": None, "sent_t": None}, msg)
+                           {"played": 0, "t": None, "sent_t": None}, msg2)
         ok &= check("打了字没发送会被推去按回车", r.get("typed") is True and r.get("sent") is True)
         ok &= check("发出去后正常汇报", (r.get("reply") or "") == "发好了。", str(r.get("reply")))
         # 本地兜底同样不做假：没发出去 → 明确说没发出去
@@ -184,10 +186,10 @@ def main() -> int:
             {"tool_calls": [], "full": "发好了。"},
         ]
         live.llm_stream = _scripted_llm([], seq)
-        rec = {"ts": "t", "text": msg}
+        rec = {"ts": "t", "text": msg2}
         r = eng._run_tools(rec, [{"name": "look_window", "arguments": {"window": "微信"}}],
                            time.time(), time.time(),
-                           {"played": 0, "t": None, "sent_t": None}, msg)
+                           {"played": 0, "t": None, "sent_t": None}, msg2)
         ok &= check("兜底也失败时不说发好了", r.get("sent") is False and "还没" in (r.get("reply") or ""),
                     str(r.get("reply")))
 

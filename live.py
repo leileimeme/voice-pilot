@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / "mcp"))
 sys.path.insert(0, str(ROOT / "asr"))
 
 import fastcore  # noqa: E402
+import guards  # noqa: E402
 
 
 def _memory_block() -> str:
@@ -532,6 +533,18 @@ def find_wake(text: str) -> tuple[bool, str]:
     return True, rest
 
 
+def _strip_wake_prefixes(text: str) -> str:
+    """「嘿 bud嘿 bud」这种 ASR 把唤醒词说两遍的：把开头的唤醒词全剥掉，剩下的才算命令
+    （以前只剥一遍，剩下那半截「嘿 bud」被当普通话送进大模型，16:28:44 实测踩坑）。"""
+    t = (text or "").strip()
+    for _ in range(3):
+        w, r = find_wake(t)
+        if not w or not r.strip():
+            return "" if w else t
+        t = r.strip()
+    return t
+
+
 # ---------------------------------------------------------------------------
 # 一轮对话（文本入口）
 # ---------------------------------------------------------------------------
@@ -697,6 +710,7 @@ class LiveEngine:
               末端响度低（end_soft）/ 整句时长（speech_s）/ 听出语气没说完（maybe_more）。"""
         t0 = time.time()
         t_heard = t_heard or t0
+        text = guards.clean(text)            # I：脏话先洗掉，别送进模型/记忆
         rec = {"ts": time.strftime("%H:%M:%S"), "text": text}
         opts = opts or {}
         if opts.get("had_pause"):
@@ -760,6 +774,47 @@ class LiveEngine:
             rec["t_actionable"] = rec["t_ack"]
             self._metric(rec)
             return rec
+
+        # 0.3) 值守微信（H，评审共识：首版只提醒不自动回，绝不自动给真人发消息）
+        if guards.is_watch_stop(text):
+            self._watch_off("好，我不盯了。")
+            rec["path"] = "watch:stop"
+            rec["t_ack"] = round((time.time() - t_heard) * 1000)
+            rec["t_first_audio"] = rec["t_actionable"] = rec["t_ack"]
+            self._metric(rec)
+            return rec
+        if guards.is_watch_intent(text):
+            rep_w = self._watch_arm(text)
+            rec["path"] = "watch:arm"
+            rec["reply"] = rep_w
+            rec["t_ack"] = round((time.time() - t_heard) * 1000)
+            rec["t_first_audio"] = rec["t_actionable"] = rec["t_ack"]
+            self._metric(rec)
+            return rec
+
+        # 0.4) 发送二次确认（E）：「要给许丹发『…』吗？」→ 用户说「确认/好的」才真发
+        ps = getattr(self, "_pending_send", None)
+        if ps is not None and time.time() > ps.get("until", 0):
+            self._pending_send = None
+            ps = None
+        if ps is not None:
+            try:
+                import voice_ops as _vo2
+                _ok = _vo2.is_affirmative(text)
+            except Exception:
+                _ok = False
+            self._pending_send = None
+            if _ok:
+                r = self._send_now(ps.get("to") or "", ps.get("text") or "")
+                msg = "发出去了。" if r.get("ok") else "没发出去，现在的窗口不对，或者没找到输入框。"
+                self._say_metric(msg)
+                rec["path"] = "send:confirmed"
+                rec["send_result"] = {k: r.get(k) for k in ("ok", "error", "blocked")}
+                rec["reply"] = msg
+                rec["t_ack"] = round((time.time() - t_heard) * 1000)
+                rec["t_first_audio"] = rec["t_actionable"] = rec["t_ack"]
+                self._metric(rec)
+                return rec
 
         # 0.45) 同句确认：「下载何同学的最新视频，确认」→ 剥掉确认词再看
         inline_ok = False
@@ -1060,7 +1115,33 @@ class LiveEngine:
                     m_ = st.get("meta") or {}
                     if m_.get("error") or m_.get("aborted"):
                         rec["llm_error"] = m_.get("error") or ("aborted:" + str(m_.get("aborted")))
-            if not self.quiet and not cancel.is_set() and ctx["req"] == getattr(self, "_req_id", 0):
+            # F（评审）：空回复不静默、不摆烂——用备用/主模型同步重试一次（不再竞速）；
+            #   真要动手就接着走工具循环，拿到文字就播出来；都没有才播兜底话术
+            if (not self.quiet and not cancel.is_set()
+                    and ctx["req"] == getattr(self, "_req_id", 0)):
+                try:
+                    _rm = self.cfg["llm"].get("fallback_model") or self.cfg["llm"]["model"]
+                    _f2, _mt2 = llm_stream(self.cfg, text, lambda s: None,
+                                           deadline=time.time() + 4.0, cancel=cancel,
+                                           model=_rm, tools=fastcore.TOOL_SCHEMA if use_tools else None)
+                    _c2 = list((_mt2 or {}).get("tool_calls") or [])
+                    _t2 = ((_mt2 or {}).get("full") or "").strip()
+                    if _c2:
+                        rec["retry"] = "tools"
+                        return self._run_tools(rec, _c2, t_heard, t0, first_audio, text=text)
+                    if _t2:
+                        rec["retry"] = "text"
+                        rec["path"] = "llm-retry"
+                        rec["model"] = _rm
+                        self._say_metric(_t2[:80])
+                        if first_audio.get("t") is None:
+                            first_audio["t"] = round((time.time() - t_heard) * 1000)
+                        first_audio["played"] = max(first_audio.get("played", 0), 1)
+                        rec["reply"] = _t2[:200]
+                except Exception:
+                    pass
+            if (not rec.get("retry") and not self.quiet and not cancel.is_set()
+                    and ctx["req"] == getattr(self, "_req_id", 0)):
                 # 操作类指令模型空回复（竞速超时/报错）→ 不能说「这个问题我暂时没想好」（像没听懂），
                 # 要说「卡住了，再说一遍」；而且别重复调模型（改本地话术直接播）
                 if fastcore.match(text) is None and _user_wants_action(text):
@@ -1165,6 +1246,15 @@ class LiveEngine:
             fastcore.reset_task_budget(text)
         except Exception:
             pass
+        # G（评审）：进工具循环先说一句「我看一下」，别让用户干等十几秒（首句出声从 15s → ~1s）
+        if first_audio.get("played", 0) == 0 and not getattr(self, "quiet", False):
+            try:
+                self._say_metric("我看一下。")
+                first_audio["t"] = round((time.time() - t_heard) * 1000)
+                first_audio["played"] = 1
+                rec["transition"] = "我看一下。"
+            except Exception:
+                pass
         msgs: list = [
             {"role": "system", "content": _system_prompt(True)},
             {"role": "user", "content": text},
@@ -1191,17 +1281,19 @@ class LiveEngine:
         done_reply = ""
         must_act = _user_wants_action(text)
         t_norm = re.sub(r"[\s，。,.!！?？、]", "", text or "")
-        msg_mode = ("发消息" in text or "发个消息" in text or any(k in text for k in _MSG_HINT)
-                    or any(k in t_norm for k in ("发个", "发条", "发一条", "发给")))
+        # B（评审）：只认「一次性、明确发消息」；「值守/只要…就/来消息就」不算（值守走 handle 的 watch 分支）
+        msg_mode = guards.is_send_intent(text)
         typed = False
+        typed_text = ""
         sent = False
+        gate_stop = ""
         in_search = False
         acted = False
         nudged = 0
         stuck = 0
         last_look_sig = ""
-        max_rounds = int(lc.get("tool_rounds", 10))
-        hard_s = float(lc.get("tool_budget_s", 22.0))
+        max_rounds = int(lc.get("tool_rounds", 8))
+        hard_s = float(lc.get("tool_budget_s", 15.0))
         t_task = time.time()
         while pending and round_i < max_rounds:
             if time.time() - t_task >= hard_s:
@@ -1219,6 +1311,34 @@ class LiveEngine:
                         args = {}
                 if time.time() - t_task >= hard_s:
                     rec["time_cut"] = True
+                    break
+                # E 发送闸门（评审最高危：误发真人不可撤回）：
+                #   input_and_send 任何时候都要过闸；回车发送在 msg_mode 下也要过闸
+                #   —— 本轮没明确「给谁发什么」→ 直接拦；内容是模型自己编的 → 先口头确认再发
+                _gate_blk = None
+                if nm == "input_and_send":
+                    _gate_blk = guards.send_content_check(text, str(args.get("text") or ""))
+                elif (nm == "press_key" and msg_mode and not in_search and typed
+                      and str(args.get("key") or "").lower() in ("enter", "return", "回车")):
+                    _gate_blk = guards.send_content_check(text, typed_text)
+                if _gate_blk is not None and not _gate_blk.get("allow"):
+                    if _gate_blk.get("need_confirm"):
+                        _txt = str(args.get("text") or typed_text or "")
+                        try:
+                            _to = fastcore._send_target(text) or ""
+                        except Exception:
+                            _to = ""
+                        self._pending_send = {"to": _to, "text": _txt, "until": time.time() + 30.0}
+                        rec["send_confirm"] = {"to": _to, "text": _txt[:40],
+                                               "reason": _gate_blk.get("reason")}
+                        gate_stop = guards.send_confirm_text(_to, _txt)
+                    else:
+                        rec["send_blocked"] = _gate_blk.get("reason")
+                        gate_stop = "这句我没听明白是要给谁发什么，就没发出去。"
+                    results.append({"ok": False, "tool": nm, "blocked": "send_gate",
+                                    "error": _gate_blk.get("reason"),
+                                    "hint": "发送被闸门拦下；已口头问用户确认或如实说没发"})
+                    all_steps.append({"tool": nm, "args": args})
                     break
                 # 发送前硬闸：发消息任务里要按回车发送 → 先校验当前会话/输入框是不是用户说的那个人
                 if (nm == "press_key" and msg_mode and not in_search and typed
@@ -1251,6 +1371,7 @@ class LiveEngine:
                 if nm == "type_text" and r.get("ok") and str(args.get("text") or "").strip():
                     if not in_search:
                         typed = True
+                        typed_text = str(args.get("text") or "")
                 if nm == "press_key" and r.get("ok") and str(args.get("key") or "").lower() in (
                         "enter", "return", "回车"):
                     if in_search:
@@ -1272,6 +1393,8 @@ class LiveEngine:
                 content = fastcore.model_tool_content(r)
                 msgs.append({"role": "tool", "tool_call_id": f"call_{len(all_results) - len(results) + i}",
                              "content": content})
+            if gate_stop:
+                break
             if done_reply or any(str(c.get("name") or "") == "done" for c in pending):
                 rec["done_tool"] = True
                 break
@@ -1411,11 +1534,16 @@ class LiveEngine:
         ok_all = all(r.get("ok") for r in all_results) if all_results else False
         # 结果汇报：done(reply) > 模型自然答复 > 本地固定短句
         rep = done_reply or final_text.strip()
-        if not rep:
+        model_reply = bool(rep)
+        if not rep and not gate_stop:
             rep = self._tools_reply(pending or calls[:3], all_results[-len(pending or calls[:3]):], ok_all)
-        if must_act and not acted:
+        overridden = False
+        if gate_stop:
+            rep = gate_stop
+            overridden = True
+        elif must_act and not acted:
             rep = "我看了窗口，但还没动手点到——你再说一遍刚才那句，我直接点。"
-            rec["reply_overridden"] = True
+            overridden = True
         elif msg_mode and (not typed or not sent):
             # 兜底：模型已点开聊天窗口但没打字/没发送 → 本地替它收尾（仅微信）
             done_local = False
@@ -1432,16 +1560,29 @@ class LiveEngine:
                     sent = True
                     done_local = True
                     rec["local_finish"] = st
-            if not typed:
-                rep = "我只点开了聊天窗口，话还没打进去——你再说一遍，我直接输入并发送。"
-            elif not sent:
-                rep = "字打进去了，但还没按发送——你再说一遍，我直接发出去。"
-            else:
-                rep = "消息发出去了。"
+            # B（评审）：按真实原因播报，不再用一句「话还没打进去」盖住所有情况
+            rep = guards.msg_reason_text(typed, sent)
             if not sent:
-                rec["reply_overridden"] = True
+                overridden = True
             elif done_local:
-                rec["reply_overridden"] = True
+                overridden = True
+        # D 数字证据 + C 成功话术守卫（评审）：只查模型自己说的话，不查本地模板句
+        if rep and not overridden and model_reply:
+            try:
+                _ev = json.dumps(all_results, ensure_ascii=False)
+            except Exception:
+                _ev = str(all_results)
+            _ng = guards.numeric_guard(rep, _ev, text)
+            if not _ng.get("ok"):
+                rec["numeric_blocked"] = _ng.get("bad")
+                rep = guards.NUM_BLOCKED
+                overridden = True
+            elif guards.claim_unsupported(rep, acted, ok_all):
+                rec["claim_blocked"] = True
+                rep = guards.CLAIM_BLOCKED
+                overridden = True
+        if overridden:
+            rec["reply_overridden"] = True
         # 跨会话记忆：记录本轮「用户说了什么 → 最后回复」（下次上线读得到，不用重复说）
         try:
             import memory_store
@@ -1532,6 +1673,161 @@ class LiveEngine:
             return {"ok": True, "sent": True, "how": "enter"}
         except Exception as e:
             return {"ok": False, "error": str(e)[:80]}
+
+    # -- 发送（口头确认后）与值守微信（H：首版只提醒不自动回，绝不自动给真人发消息） --------
+    def _send_now(self, to: str, msg: str) -> dict:
+        """二次确认后真发：再校验一次窗口/输入框是那个人 → 点输入框 → input_and_send。"""
+        try:
+            import wmcp_exec
+            if not wmcp_exec.available():
+                return {"ok": False, "error": "执行层不可用"}
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:80]}
+        try:
+            allow_any = (not to and fastcore._send_allowed_any())
+            chk = wmcp_exec.check_send_target(to, allow_any=allow_any)
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:80]}
+        if not chk.get("ok"):
+            return {"ok": False, "error": chk.get("error") or "窗口不对", "blocked": "send_target"}
+        ref, win = self._find_chat_input()
+        if ref is None:
+            return {"ok": False, "error": "没找到聊天输入框"}
+        try:
+            wmcp_exec.click_ref(int(ref))
+            time.sleep(0.25)
+            rs = wmcp_exec.input_and_send(msg, target=to,
+                                          allow_any=(not to and fastcore._send_allowed_any()))
+            try:
+                self._metric({"ts": time.strftime("%H:%M:%S"), "path": "send:confirmed",
+                              "to": to, "text": str(msg)[:60], "ok": bool(rs.get("ok"))})
+            except Exception:
+                pass
+            return rs
+        except Exception as e:
+            return {"ok": False, "error": str(e)[:80]}
+
+    _WATCH_UI_WORDS = ("微信", "聊天", "通讯录", "收藏", "朋友圈", "视频号", "看一看", "搜一搜",
+                       "小程序", "文件传输助手", "会话", "发送", "表情", "截图", "聊天记录", "设置")
+
+    @staticmethod
+    def _watch_items(res: dict) -> list:
+        """从 look 结果里挑出「会话列表里的消息文本」（只要列表项，排除按钮/输入框/时间）。"""
+        out = []
+        for it in (res.get("items") or []):
+            nm = str(it.get("name") or "").strip()
+            tp = str(it.get("type") or "")
+            if not nm or len(nm) < 2 or len(nm) > 40:
+                continue
+            if not any(k in tp for k in ("列表", "list", "ListItem")):
+                continue
+            if re.match(r"^\d{1,2}[:：]\d{2}$", nm) or re.match(r"^(昨天|星期|周)", nm):
+                continue
+            if any(w == nm or w in nm for w in LiveEngine._WATCH_UI_WORDS):
+                continue
+            out.append(nm)
+        return out
+
+    def _watch_arm(self, text: str) -> str:
+        """开值守（只提醒）：抠出联系人 → 起后台线程轮询，有新消息就播报，不自动回。"""
+        try:
+            to = fastcore._send_target(text) or ""
+        except Exception:
+            to = ""
+        if not to:
+            _who = ""
+            for rx in (
+                r"(?:值守|盯着|守着|看着|关注|帮我看(?:着)?)(?:一下)?(?:微信|QQ|qq)?[，,、：:\s]*"
+                r"([\u4e00-\u9fffA-Za-z0-9_]{2,6}?)(?=$|[，,。、：:\s]|发消息|来消息|回消息|发来|给你|发给|就|回|说|他|她)",
+                r"([\u4e00-\u9fffA-Za-z0-9_]{2,6}?)(?:发消息|来消息|回消息|发来|给你发|给你回|回你|他回|她回)",
+                r"自动回(?:复)?(?:给|一下)?([\u4e00-\u9fffA-Za-z0-9_]{2,6})",
+            ):
+                m = re.search(rx, text)
+                if m:
+                    _who = m.group(1)
+                    break
+            for w0 in ("只要", "一旦", "要是", "如果", "每当", "每次", "我们", "帮我", "帮忙", "请你", "请",
+                       "你", "我", "在", "先"):
+                if _who.startswith(w0) and len(_who) - len(w0) >= 2:
+                    _who = _who[len(w0):]
+            to = _who
+        if to in ("微信", "消息", "一下", "点", "你", "他", "她"):
+            to = ""
+        cw = self.cfg.get("watch", {}) if isinstance(self.cfg, dict) else {}
+        w = {"on": True, "to": to, "seen": None,
+             "until": time.time() + float(cw.get("max_min", 30.0)) * 60.0,
+             "interval": float(cw.get("interval_s", 10.0)), "n": 0}
+        self._watch = w
+        th = getattr(self, "_watch_thread", None)
+        if not th or not th.is_alive():
+            self._watch_thread = threading.Thread(target=self._watch_loop, daemon=True, name="vp-watch")
+            self._watch_thread.start()
+        who = to or "微信"
+        rep = f"我盯着{who}，有新消息就告诉你。"
+        self._say_metric(rep)
+        return rep
+
+    def _watch_off(self, say_text: str = "") -> None:
+        w = getattr(self, "_watch", None)
+        if w:
+            w["on"] = False
+        self._watch = None
+        if say_text and not getattr(self, "quiet", False):
+            self._say_metric(say_text)
+
+    def _watch_loop(self) -> None:
+        """值守线程：每 interval 秒读一次微信窗口；到期自动停。只提醒、不点击、不发送。"""
+        while True:
+            w = getattr(self, "_watch", None)
+            if not w or not w.get("on"):
+                return
+            if time.time() > w.get("until", 0):
+                who = w.get("to") or "微信"
+                self._watch = None
+                if not getattr(self, "quiet", False):
+                    self._say_metric(f"时间到了，先不盯{who}了。")
+                return
+            if getattr(self, "quiet", False):
+                return
+            time.sleep(float(w.get("interval", 10.0)))
+            w = getattr(self, "_watch", None)
+            if not w or not w.get("on"):
+                return
+            try:
+                self._watch_tick(w)
+            except Exception:
+                pass
+
+    def _watch_tick(self, w: dict) -> None:
+        """一次轮询：look 微信窗口 → 会话列表文本项和上次快照比，多出来的当新消息播报。"""
+        try:
+            import wmcp_exec
+            if not wmcp_exec.available():
+                return
+            r = wmcp_exec.look("微信", 30)
+        except Exception:
+            return
+        if not r.get("ok"):
+            return
+        items = self._watch_items(r)
+        if w.get("seen") is None:
+            w["seen"] = set(items)
+            return
+        seen = w["seen"]
+        new = [x for x in items if x not in seen]
+        for x in new:
+            seen.add(x)
+        to = w.get("to") or ""
+        for x in new[:3]:
+            w["n"] = w.get("n", 0) + 1
+            msg = (f"{to}来消息了：{x}" if to else f"微信有新消息：{x}")[:44]
+            if not getattr(self, "quiet", False):
+                self._say_metric(msg)
+            try:
+                self._metric({"ts": time.strftime("%H:%M:%S"), "path": "watch:alert",
+                              "to": to, "text": x[:60], "heard": msg})
+            except Exception:
+                pass
 
     @staticmethod
     def _find_chat_input() -> tuple:
@@ -1642,7 +1938,8 @@ class LiveEngine:
             elif nm in ("open_app", "open_url", "settings"):
                 rep = fastcore.quick_reply({"kind": nm if nm != "settings" else "settings"})
         if not rep:
-            rep = "弄好了。" if ok_all else "这个没做成，等会儿再试一次吧。"
+            # C（评审）：没有验收证据不许说「弄好了」
+            rep = guards.FALLBACK_DONE if ok_all else guards.FALLBACK_FAIL
         return rep
 
     # -- 自声回声过滤 --------------------------------------------------------
@@ -1939,6 +2236,7 @@ class MicLoop:
             self._wake_up()
             print(f"[wake] {text}", flush=True)
             self.eng.say(self.eng.cfg["wake"]["wake_reply"])
+            rest = _strip_wake_prefixes(rest)
             if rest and len(rest) >= 2:
                 self.eng.handle(rest, t_heard=t_heard, opts=opts)
             return True

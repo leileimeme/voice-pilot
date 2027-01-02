@@ -23,9 +23,9 @@ think_max_s = 2.2
 # 关掉就回到纯聊天（不再动手）
 tools = true
 # 工具结果回传给模型继续推理：最多几轮 / 整个工具阶段的时间预算（秒）
-# A 修订版：看→做→再看→done 多步循环；10 轮封顶 + 22 秒硬超时（见 fastcore._TASK_STATE）
-tool_rounds = 10
-tool_budget_s = 22.0
+# A 修订版：看→做→再看→done 多步循环；8 轮封顶 + 15 秒硬超时（第 6 轮评审：10→8、22→15 压延迟）
+tool_rounds = 8
+tool_budget_s = 15.0
 # 看屏幕用的视觉模型（主模型 glm 不收图片）：read_screen 截图后交给它读成文字
 vision_model = "glm-5.3-flash"
 vision_timeout_s = 25.0
@@ -102,6 +102,12 @@ http_timeout_s = 12
 download_timeout_s = 60
 # 最多重试次数（网络类错误）
 retries = 1
+
+[watch]
+# 值守微信（H，第 6 轮评审降级：只提醒不自动回）：每 interval_s 秒看一次微信窗口
+interval_s = 10
+# 最长盯多久（分钟），到点自动停
+max_min = 30
 
 [esp32]
 # 可选硬件：有板子就填端口（如 "COM9"），没有就留空 -> 自动探测
