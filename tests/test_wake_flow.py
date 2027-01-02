@@ -200,6 +200,37 @@ def main() -> int:
     finally:
         memory_store.STORE = _old_store
 
+    # 15) 播放中打断：只认明确词 + 自声回声不能把「休息/不用了」当成下线（用户反馈「说完一句就下线」）
+    for s in ("你先下线", "晚安", "暂停一下", "安静", "你先休息", "好的，我不需要了，你先下线"):
+        ok &= check(f"打断词: {s}", live.is_interrupt(s) is True)
+    for s in ("这样吧", "休息一下", "拜拜", "再见", "我要休息了",
+              "先别下线", "你要下线了吗", "我们继续"):
+        ok &= check(f"日常句不算打断: {s}", live.is_interrupt(s) is False)
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop._wake_up()
+    eng._note_spoken("好的，你先休息一下吧。")
+    r = loop.process_text("你先休息", time.time(), during_play=True)
+    ok &= check("自声回声打断被忽略", r is False and eng.quiet is False and loop.awake is True)
+
+    eng = make_eng()
+    recs = []
+    eng._metric = lambda rec: recs.append(rec)
+    loop = live.MicLoop(eng)
+    loop._wake_up()
+    r = loop.process_text("你先下线", time.time(), during_play=True)
+    ok &= check("播放中说下线 → 静音+awake关+记metrics",
+                r is True and eng.quiet is True and loop.awake is False
+                and recs and recs[-1].get("path") == "interrupt:offline", str(recs))
+    eng = make_eng()
+    recs = []
+    eng._metric = lambda rec: recs.append(rec)
+    loop = live.MicLoop(eng)
+    loop._wake_up()
+    r = loop.process_text("安静", time.time(), during_play=True)
+    ok &= check("播放中说安静 → intercept:mute 记录",
+                r is True and eng.quiet is True and recs and recs[-1].get("path") == "interrupt:mute", str(recs))
+
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 

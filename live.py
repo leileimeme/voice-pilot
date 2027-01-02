@@ -1887,16 +1887,30 @@ class MicLoop:
             # 播放中只认「打断词」「唤醒词」，以及「刚唤醒后紧接着说的命令」——
             # 后者常和「我在。」的播报撞在一起，如直接丢掉就表现为「说了没反应」。
             if is_interrupt(text):
+                # 自声回声：喇叭里刚播的句子被麦克风听回去（含「休息/不用了/暂停」等词）→ 绝不当成用户打断
+                try:
+                    if self.eng._is_echo(text, window_s=12.0):
+                        print(f"[ignored·打断回声] {text}", flush=True)
+                        return False
+                except Exception:
+                    pass
                 self.eng.stop_speaking()          # 先停，后面再说“好的，我安静”
                 self._silence_now()
                 try:
                     _a = fastcore.match(text)
                 except Exception:
                     _a = None
-                _say = (fastcore.ACK.get("offline") if (_a or {}).get("kind") == "offline"
+                _kind = (_a or {}).get("kind") or ""
+                _say = (fastcore.ACK.get("offline") if _kind == "offline"
                         else self.eng.cfg["wake"]["silent_text"])
                 self.eng.say(_say)
                 print(f"[interrupt] {text}", flush=True)
+                # 打断路径原来不写 metrics，出了「说完一句就哑了」在日志里查不到原因
+                try:
+                    self.eng._metric({"ts": time.strftime("%H:%M:%S"), "text": text,
+                                      "path": "interrupt:" + (_kind or "mute"), "during_play": True})
+                except Exception:
+                    pass
                 return True
             now_a = time.time()
             if self.awake and now_a < self._await_until and text.strip():
@@ -2186,6 +2200,11 @@ class MicLoop:
 
 # 播放中的「打断词」：只认这些明确的短词，别的不处理（避免把喇叭回声/用户自己在说话当命令）
 _INTERRUPT_WORDS = ("安静", "静默", "别说了", "闭嘴", "不需要", "不用了", "停下", "暂停", "取消")
+# 播放中「口头下线」只认这些明确说法；不能把「休息一下/这样吧/再见/拜拜/暂停/取消」这类日常词算进来——
+# 喇叭播报被麦克风听回去（自声回声）或用户随口一句「这样吧」会被误判成下线（实测：说完一句就哑了）
+_OFFLINE_INTERRUPT = ("下线", "先下线", "退下", "待命", "待命吧", "待命一下", "晚安", "下班",
+                      "你先休息", "去休息", "你休息吧", "休息吧", "你歇着吧", "歇着吧", "歇会吧")
+_OFFLINE_INTERRUPT_NEG = ("吗", "么", "别", "不要", "不用", "不想", "不下", "继续", "回来")
 
 # 话没说完的迹象：句末是连接词/停顿词（「我想让你…」「明天我…」）
 _TRAILING_OPENERS = ("然后", "就是", "那个", "我想", "我要", "帮我", "能不能", "可不可以",
@@ -2197,14 +2216,12 @@ def is_interrupt(text: str) -> bool:
     t = re.sub(r"[\s，。,.!！?？、]", "", (text or "").lower())
     if not t or len(t) > 12:
         return False
-    if any(w in t for w in _INTERRUPT_WORDS):
+    # 播报中也认「你先下线/待命/晚安」类话——只认明确的，且带否定/疑问的不算
+    if not any(w in t for w in _OFFLINE_INTERRUPT_NEG) and any(t == w or t.endswith(w) for w in _OFFLINE_INTERRUPT):
         return True
-    # 播报中也认「你先下线/待命/休息」类话
-    try:
-        a = fastcore.match(text)
-        return bool(a and a.get("kind") in ("offline", "sleep", "cancel"))
-    except Exception:
+    if len(t) > 8:
         return False
+    return any(w in t for w in _INTERRUPT_WORDS)
 
 
 def bench() -> None:
