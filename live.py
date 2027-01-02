@@ -1127,7 +1127,7 @@ class LiveEngine:
             rep = "我看了窗口，但还没动手点到——你再说一遍刚才那句，我直接点。"
             rec["reply_overridden"] = True
         # 学会这次的做法：下次同类指令本地直接跑，不用再问模型
-        if ok_all and all_steps and not self.quiet and use_skill_learn:
+        if ok_all and all_steps and acted and not self.quiet and use_skill_learn:
             try:
                 import skills_mem
                 if skills_mem.learn(text, all_steps, rep) is not None:
