@@ -75,12 +75,22 @@ def main() -> int:
         ok &= check("纯搜索问答不学成技能", r is None)
         r = sm.learn("看看有哪些按钮", [{"tool": "look_window", "args": {"window": "记事本"}}])
         ok &= check("只读步骤不学成技能", r is None)
-        # 真正的多步操作仍要学（回归别被闸误杀）
+        # 固定编号（click ref=14）不可复用：换布局就点错 → 不学
         r = sm.learn("打开记事本然后点一下文件菜单",
                      [{"tool": "open_app", "args": {"name": "记事本"}},
                       {"tool": "look_window", "args": {"window": "记事本"}},
                       {"tool": "click", "args": {"ref": "14"}}])
-        ok &= check("多步操作仍可学", r is not None)
+        ok &= check("含固定编号 ref 不学", r is None)
+        # 不靠编号的多步操作仍要学（回归别被闸误杀）
+        r = sm.learn("打开记事本然后输入今天天气不错",
+                     [{"tool": "open_app", "args": {"name": "记事本"}},
+                      {"tool": "type_text", "args": {"text": "今天天气不错"}}],
+                     reply="打开了记事本，已输入“今天天气不错”。")
+        ok &= check("不靠编号的多步操作仍可学", r is not None)
+        # 兜底话术「弄好了」不算做成，不学
+        r = sm.learn("打开首页然后随便看看",
+                     [{"tool": "open_app", "args": {"name": "记事本"}}], reply="弄好了。")
+        ok &= check("兜底话术弄好了不学", r is None)
     finally:
         # 还原现场（别把测试学的假技能留给真实使用）
         sm.save(bak)

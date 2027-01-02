@@ -540,15 +540,19 @@ def read_window_uia(window: str = "") -> dict:
         w = _find_window(window) if window else None
         if w is None:
             return {"ok": False, "error": f"没找到「{window}」窗口"}
-        r = mod.read_window_text(w["hwnd"], max_items=80)
+        r = mod.read_window_text(w["hwnd"], max_items=200)
         if not r.get("ok"):
             return r
-        # 只留列表项/文本/按钮名，去重；优先要 ListItemControl（会话行）
+        # 只留列表项/文本/按钮名/输入框，去重；以前把 EditControl 过滤掉了，读不到聊天输入框。
         names, seen, unread = [], set(), []
+        edits = []
         for it in r.get("items") or []:
             nm = it.get("name") or ""
             t = it.get("type") or ""
             if not nm or nm in seen:
+                continue
+            if t == "EditControl":
+                edits.append(nm)
                 continue
             if t not in ("ListItemControl", "TextControl", "ButtonControl", None):
                 continue
@@ -564,7 +568,8 @@ def read_window_uia(window: str = "") -> dict:
             if "条新消息" in clean or "未读" in clean:
                 unread.append(clean)
             names.append(clean)
-        return {"ok": True, "window": window, "items": names[:40], "unread": unread, "count": len(names)}
+        return {"ok": True, "window": window, "items": names[:40], "unread": unread,
+                "edits": edits[:10], "count": len(names)}
     except Exception as e:
         return {"ok": False, "error": str(e)[:160]}
 
@@ -659,6 +664,11 @@ def match(text: str) -> dict | None:
     # 交给学过的技能/大模型（本地只能开软件，搜不了它的界面）。
     m = re.search(r"(?:搜索|搜一下|搜|查一下|查询)(.+?)(?:的视频|的文章|的账号|的视频?)?$", text or "")
     if m and ("搜" in t or "查" in t):
+        # 「搜一下今天的天气怎么样，给喳喳喳发个消息告诉他」：search 正则会把后半句一起吞掉，
+        # 后面的发消息动作直接丢了。q 里带发/告诉/消息 → 整句交给大模型多步做。
+        q_raw = m.group(1)
+        if any(k in q_raw for k in ("给", "发个", "发消息", "发一条", "告诉他", "告诉她", "告诉", "消息", "聊", "回复")):
+            return None
         if any(n in t for n in APPS) and not any(s in t for s in SITES):
             return None
         q = m.group(1).strip("，。 ")
@@ -681,6 +691,10 @@ def match(text: str) -> dict | None:
     if any(k in t for k in _UI_ACTION_HINT):
         return None
     ask = any(k in t for k in ("打开", "启动", "运行", "开一下", "开个"))
+    # 「打开微信给喳喳喳发消息」「打开微信告诉他今天天气」：不是「打开软件」，
+    # 后面还有发消息的动作；快路径只认打开会抢走并丢掉后半句 → 整句交大模型。
+    if any(k in t for k in ("发消息", "发个消息", "发一条", "发给", "告诉他", "告诉她", "告诉", "回消息", "回复他", "回复她")):
+        return None
     # 会话式追问（「帮我看一下微信有没有未读消息」「微信里有哪些聊天」）：不是「打开软件」，
     # 必须交给大模型去查/去看；这里有软件名也不能抢成「打开它」。
     if not ask and any(k in t for k in _FOLLOW_HINT) and any(n in t for n in APPS):

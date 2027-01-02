@@ -48,6 +48,14 @@ def main() -> int:
     # 纯「打开/启动+软件名」仍走快路径（不能被误伤）
     a = fastcore.match("打开微信")
     ok &= check("纯打开微信仍走快路径", (a or {}).get("kind") == "open_app")
+    # 3.6) 「搜索+发消息」复合句不许被 search 正则吞成一句搜索（实测 q=「今天的天气怎么样，给渣渣渣发个消息告诉他」），
+    #      「打开微信给X发消息」也不许被 open_app 抢走（后半句直接丢）
+    for text in ("你直接自己搜一下今天的天气怎么样，给渣渣渣发个消息告诉他",
+                 "打开微信给喳喳喳发消息", "打开微信告诉喳喳喳今天天气怎么样",
+                 "给喳喳喳发个消息，告诉他今天的天气如何"):
+        ok &= check(f"复合句不抢: {text}", fastcore.match(text) is None)
+    a = fastcore.match("搜索七里香")
+    ok &= check("单纯搜索仍走快路径", (a or {}).get("kind") == "search" and a.get("q") == "七里香")
     # 4) 桌面软件列举
     a = fastcore.match("看一下桌面上有哪些软件")
     ok &= check("桌面软件", (a or {}).get("kind") == "desktop_apps")

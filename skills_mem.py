@@ -265,6 +265,14 @@ def learn(text: str, steps: list, reply: str = "") -> dict | None:
     if all(s.get("tool") in ("read_screen", "read_window_text", "look_window", "list_windows",
                              "get_screen_info", "search") for s in steps):
         return None
+    # 固定编号不可复用：click(ref="19") 只是「那一次」控件清单里的编号，换布局/换窗口就点到别处
+    # （实测把「打开第二个对话框」学成 click ref 19，下次照样点错）。要学就学不靠编号的步骤。
+    if any(s.get("tool") == "click" and (s.get("args") or {}).get("ref") not in (None, "")
+           for s in steps):
+        return None
+    # 兜底话术不算「做成了」：reply 是「弄好了。」这类敷衍话 → 视为没达成，不学
+    if (reply or "").strip() in ("弄好了", "弄好了。", "点好了", "点好了。", "OK", "ok"):
+        return None
     skel, slots = _extract_slots(text)
     keys = list(slots.keys())
     tpl_steps = _templatize(steps, slots)

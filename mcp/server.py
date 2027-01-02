@@ -438,7 +438,7 @@ def read_window_text(hwnd: int, max_items: int = 40) -> dict:
         win = auto.ControlFromHandle(hwnd)
         if win is not None:
             def _walk(c, d=0):
-                if d > 12 or len(items) >= max_items:
+                if d > 16 or len(items) >= max_items or time.time() > deadline:
                     return
                 try:
                     ch = c.GetChildren()
@@ -456,8 +456,9 @@ def read_window_text(hwnd: int, max_items: int = 40) -> dict:
                                       "rect": [int(r.left), int(r.top), int(r.right - r.left),
                                                int(r.bottom - r.top)]})
                     _walk(x, d + 1)
-                    if len(items) >= max_items:
+                    if len(items) >= max_items or time.time() > deadline:
                         return
+            deadline = time.time() + 2.4
             _walk(win)
     except Exception as e:
         return {"ok": False, "title": title, "error": str(e)[:120], "items": items[:max_items]}
@@ -651,9 +652,12 @@ def look_window_by_hwnd(hwnd: int, max_items: int = 40) -> dict:
         ctrl = auto.ControlFromHandle(hwnd)
     except Exception as e:
         return {"ok": False, "error": f"读控件树失败: {str(e)[:80]}", "items": [], "text": ""}
-    raw = _uia_walk(ctrl, deadline=time.time() + 1.8)
+    # 微信这类大窗口：浅层(12)/300 节点只读得到 90 来个控件，聊天输入框和发送按钮在
+    # 更深/更后面，模型根本「看不见输入框」→ 只能点开会话就说弄好了。实测 16 层/700 节点
+    # ~2s 能稳定读到 EditControl（输入框）和 ButtonControl 发送。
+    raw = _uia_walk(ctrl, max_nodes=700, max_depth=16, deadline=time.time() + 2.4)
 
-    items, seen = [], set()
+    all_items, seen = [], set()
     for it in raw:
         nm, ct = it["name"], it["type"]
         if nm in _REF_SKIP_NAMES and ct in ("MenuBarControl", "MenuItemControl", "TitleBarControl"):
@@ -666,18 +670,36 @@ def look_window_by_hwnd(hwnd: int, max_items: int = 40) -> dict:
         seen.add(key)
         r = it["rect"]
         cx, cy = r[0] + r[2] // 2, r[1] + r[3] // 2
-        items.append({"ref": len(items) + 1, "name": nm, "type": ct,
-                      "x": cx, "y": cy, "rect": r, "where": _ref_where(r, win_rect)})
-        if len(items) >= max_items:
-            break
+        all_items.append({"name": nm, "type": ct,
+                          "x": cx, "y": cy, "rect": r, "where": _ref_where(r, win_rect)})
+
+    # 超过 max_items 时别按树顺序硬截（会把输入框/发送截掉）：输入框、发送按钮排最前，
+    # 其次是列表项，其余按原顺序补满。编号按排好的顺序 1..N 重排，click(ref) 才对得上。
+    def _prio(it):
+        ct, nm = it["type"], it["name"]
+        if ct == "EditControl":
+            return 0
+        if "发送" in nm or ct in ("DocumentControl",):
+            return 1
+        if ct == "ListItemControl":
+            return 2
+        return 3
+
+    if len(all_items) > max_items:
+        all_items = sorted(all_items, key=_prio)[:max_items]
+    items = [dict(it, ref=i + 1) for i, it in enumerate(all_items)]
 
     with _REF_LOCK:
         global _REFS
         _REFS = {str(it["ref"]): it for it in items}
 
-    lines = [f"窗口「{_window_title(hwnd)}」里这些控件可以点（编号→名字→位置）："]
+    lines = [f"窗口「{_window_title(hwnd)}」里这些控件可以点（编号→名字→位置；标了输入框/发送按钮的是关键控件）："]
     for it in items:
         t = it["type"].replace("Control", "")
+        if it["type"] == "EditControl":
+            t = "输入框"
+        elif it["type"] == "ButtonControl" and "发送" in it["name"] and "文件" not in it["name"]:
+            t = "发送按钮"
         lines.append(f"[{it['ref']}] {it['name']}（{t}，{it['where']}，{it['x']},{it['y']}）")
     return {"ok": True, "window": _window_title(hwnd), "count": len(items),
             "items": items, "text": "\n".join(lines) if items else "这个窗口没读到可点的控件"}

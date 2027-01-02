@@ -123,6 +123,97 @@ def main() -> int:
                            {"played": 0, "t": None, "sent_t": None}, "现在是什么界面")
         ok &= check("纯提问不触发守卫", r.get("must_act") is False and not r.get("no_action"))
         ok &= check("纯提问正常回答", (r.get("reply") or "") == "是记事本。", str(r.get("reply")))
+
+        # ---- C. 发消息必须「输入+发送」才算做完 -----------------------------
+        msg = "给喳喳喳发个消息，告诉他今天的天气如何"
+        ok &= check("发消息句触发 must_act", live._user_wants_action(msg) is True)
+        ok &= check("告诉谁算要发消息", live._user_wants_action("你直接告诉渣渣渣，今天天气怎么样") is True)
+        ok &= check("「告诉我」是问信息不算操作", live._user_wants_action("告诉我今天天气怎么样") is False)
+
+        # C1) 只点开会话就说「弄好了」→ 被推 → 仍只点了会话 → 不许说弄好了
+        seq = [
+            {"tool_calls": [{"name": "look_window", "arguments": {"window": "微信"}}], "full": ""},
+            {"tool_calls": [{"name": "click", "arguments": {"ref": "6"}}], "full": ""},
+            {"tool_calls": [], "full": "弄好了。"},
+            {"tool_calls": [{"name": "look_window", "arguments": {"window": "微信"}}], "full": ""},
+            {"tool_calls": [], "full": "弄好了。"},
+        ]
+        live.llm_stream = _scripted_llm([], seq)
+        fastcore.run_tool = lambda nm, args, cfg=None: _FakeRes(
+            ok=True, tool=nm, window="微信", count=8, ref="6", name="喳喳喳",
+            text="[2] 喳喳喳（输入框，下右区，1150,854）", items=[])
+        # 别让本地兜底真的去点微信：这里只测「没打出去不许说弄好了」的判定
+        eng._finish_message_local = lambda t: {"ok": False, "error": "mock"}
+        eng._send_enter_local = lambda: {"ok": False, "error": "mock"}
+        rec = {"ts": "t", "text": msg}
+        r = eng._run_tools(rec, [{"name": "look_window", "arguments": {"window": "微信"}}],
+                           time.time(), time.time(),
+                           {"played": 0, "t": None, "sent_t": None}, msg)
+        ok &= check("只点会话不算发消息", r.get("msg_mode") is True and r.get("sent") is False
+                    and r.get("msg_incomplete") is True)
+        ok &= check("没发出去不许说弄好了", "弄好了" not in (r.get("reply") or "")
+                    and "还没" in (r.get("reply") or ""), str(r.get("reply")))
+        ok &= check("发消息类没做完不学成技能", not r.get("learned"))
+
+        # C2) 只打了字没按回车 → 也要被推 → 按了 enter 才算 sent
+        seq = [
+            {"tool_calls": [{"name": "look_window", "arguments": {"window": "微信"}}], "full": ""},
+            {"tool_calls": [{"name": "click", "arguments": {"ref": "2"}}], "full": ""},
+            {"tool_calls": [{"name": "type_text", "arguments": {"text": "今天多云转晴"}}], "full": ""},
+            {"tool_calls": [], "full": "弄好了。"},
+            {"tool_calls": [{"name": "press_key", "arguments": {"key": "enter"}}], "full": ""},
+            {"tool_calls": [], "full": "发好了。"},
+        ]
+        live.llm_stream = _scripted_llm([], seq)
+        rec = {"ts": "t", "text": msg}
+        r = eng._run_tools(rec, [{"name": "look_window", "arguments": {"window": "微信"}}],
+                           time.time(), time.time(),
+                           {"played": 0, "t": None, "sent_t": None}, msg)
+        ok &= check("打了字没发送会被推去按回车", r.get("typed") is True and r.get("sent") is True)
+        ok &= check("发出去后正常汇报", (r.get("reply") or "") == "发好了。", str(r.get("reply")))
+        # 本地兜底同样不做假：没发出去 → 明确说没发出去
+        eng._finish_message_local = lambda t: {"ok": False, "error": "mock"}
+        eng._send_enter_local = lambda: {"ok": False, "error": "mock"}
+        seq = [
+            {"tool_calls": [{"name": "look_window", "arguments": {"window": "微信"}}], "full": ""},
+            {"tool_calls": [{"name": "click", "arguments": {"ref": "6"}}], "full": ""},
+            {"tool_calls": [{"name": "type_text", "arguments": {"text": "今天多云转晴"}}], "full": ""},
+            {"tool_calls": [], "full": "发好了。"},
+            {"tool_calls": [], "full": "发好了。"},
+        ]
+        live.llm_stream = _scripted_llm([], seq)
+        rec = {"ts": "t", "text": msg}
+        r = eng._run_tools(rec, [{"name": "look_window", "arguments": {"window": "微信"}}],
+                           time.time(), time.time(),
+                           {"played": 0, "t": None, "sent_t": None}, msg)
+        ok &= check("兜底也失败时不说发好了", r.get("sent") is False and "还没" in (r.get("reply") or ""),
+                    str(r.get("reply")))
+
+        # ---- D. 自声回声过滤：刚播报的「我在。」被 ASR 听回来 → 不当指令 --------
+        eng2 = live.LiveEngine.__new__(live.LiveEngine)
+        eng2.cfg = live.load_config()
+        eng2.voice = type("V", (), {"speak": lambda self, t: 0.0, "busy": lambda self: False,
+                                    "stop": lambda self: None})()
+        eng2.stats = []
+        eng2.quiet = False
+        eng2._busy_lock = __import__("threading").Lock()
+        eng2._pending_confirm = None
+        eng2._state = "idle"
+        eng2.esp32 = None
+        eng2._hw_wake = False
+        eng2._cancel = __import__("threading").Event()
+        eng2._req_id = 0
+        eng2._first_audio_t = None
+        got = []
+        eng2.handle = lambda t, **kw: got.append(t) or {}
+        loop = live.MicLoop(eng2)
+        loop.awake = True
+        loop.awake_until = time.time() + 25
+        eng2.say("我在。")
+        loop.process_text("我在", time.time())
+        ok &= check("回声『我在』被过滤掉", got == [], str(got))
+        loop.process_text("打开记事本", time.time())
+        ok &= check("正常指令不被过滤误伤", got == ["打开记事本"], str(got))
     finally:
         live.llm_stream = orig_llm
         fastcore.run_tool = orig_run_tool
