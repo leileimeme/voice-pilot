@@ -69,6 +69,7 @@
 | 话说到一半被截断 | `[audio] silence_s` 从 0.9 调到 1.0–1.2；或说话中间别停太久 |
 | 它总在我想完之前就开口 | `[llm] think_after_s` 从 1.3 调到 1.6–1.8；`[audio] silence_s` 调到 1.0 |
 | 说了「打开XX」它只答不动手 | 检查 `[llm] tools = true`；跑 `python tests/test_fastcore.py` 看匹配；新软件可加到 `fastcore.APPS` 或放桌面快捷方式（自动认） |
+| 说了「点击进入微信」「把微信登录上去」它只回「弄好了」却没点 | 已修：① 本地快路径以前把带软件名的界面动作句抢成「打开软件」（只又拉一次登录界面）→ 现在含点击/按钮/进入/登录等界面动作词一律交给大模型；② 大模型只看了窗口没动手时会被推一把调动作工具，推不动就如实说「我看了窗口，但还没动手点到」，不再假报「弄好了」。跑 `python tests/test_action_guard.py` 验证 |
 | 打开了微信，接着说「看看有没有未读消息」不灵 | 已修：新增 `read_window_text`/`read_screen` 看屏幕工具 + 工具结果回传模型多轮；跑 `python tests/test_followup.py` 验证；截图识图需要 `[llm] vision_model = "deepseek-v4.1-flash"`（glm 不收图片） |
 | 下载没成 | 看 `logs/ops.jsonl` 的 `error`；网络类错误自动重试 1 次 |
 | 新指令（如「打开网易云搜晴天」）第一次能做，之后就变快了 | 正常：第一次由大模型拆步骤并动手，成功后存成技能（`data/skills.json`）；第二次同类指令（换歌名/换措辞）本地直接跑、不调模型。想删学过的技能就删 `data/skills.json` 或把 `[llm] learn_skills = false` |

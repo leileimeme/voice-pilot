@@ -40,6 +40,14 @@ def main() -> int:
     # 3) 问句/聊天不能抢去执行
     for text in ("为什么谷歌浏览器打不开", "你觉得我该用什么浏览器", "谷歌浏览器是什么", "你觉得人工智能会改变教育吗"):
         ok &= check(f"不抢: {text}", fastcore.match(text) is None)
+    # 3.5) 界面动作句不许抢成「打开软件」（实测：点击进入微信 / 进入微信 被抢成 open_app，
+    #      结果只是又拉一次 weixin:// 登录界面，等于没点 → 必须交给大模型看控件再点）
+    for text in ("点击进入微信", "进入微信", "把微信登录上去", "微信现在是没有登录的状态，你把它登录上去",
+                 "点一下文件菜单", "点开设置按钮", "点一下微信里的进入微信按钮"):
+        ok &= check(f"界面动作不抢: {text}", fastcore.match(text) is None)
+    # 纯「打开/启动+软件名」仍走快路径（不能被误伤）
+    a = fastcore.match("打开微信")
+    ok &= check("纯打开微信仍走快路径", (a or {}).get("kind") == "open_app")
     # 4) 桌面软件列举
     a = fastcore.match("看一下桌面上有哪些软件")
     ok &= check("桌面软件", (a or {}).get("kind") == "desktop_apps")

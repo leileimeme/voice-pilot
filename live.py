@@ -57,6 +57,22 @@ _MODEL_STATS: dict = {}
 _MSTAT_LOCK = threading.Lock()
 
 
+_ACTION_WORDS = ("点", "按", "输", "输入", "写", "打开", "开一下", "启动", "运行", "登录", "登入",
+                 "进入", "切换", "关闭", "退出", "最小化", "最大化", "拖动", "滚动", "选", "勾",
+                 "发送", "发给", "回复", "搜索", "搜一下", "查一下", "下载", "保存", "粘贴", "复制")
+
+
+def _user_wants_action(text: str) -> bool:
+    """用户这句话是不是要「操作电脑」而不是纯聊天/提问。
+    用于工具轮守卫：要操作但模型只调了只读工具（看窗口/截屏）→ 必须推它动手，不许「弄好了」交差。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if any(k in t for k in ("为什么", "怎么", "什么是", "你会", "你叫", "你好", "你觉得", "是什么")):
+        return False
+    return any(k in t for k in _ACTION_WORDS)
+
+
 def _model_note(model: str, first_ms: float | None, error: str | None = None) -> None:
     with _MSTAT_LOCK:
         st = _MODEL_STATS.setdefault(model, {"ttft": None, "n": 0, "fails": 0})
@@ -1011,6 +1027,12 @@ class LiveEngine:
         pending = calls[:3]
         round_i = 0
         final_text = ""
+        # 「必须动手」守卫：用户要的是操作（点/输/按/开），但模型几轮下来只调了只读工具
+        # （list_windows/read_screen/look_window）就打算收工 → 不能播「弄好了」假装成功。
+        # 实测：微信登录界面它拿到 [6] 进入微信（960,635）却只读不点，回「弄好了。」→ 没反应。
+        must_act = _user_wants_action(text)
+        acted = False
+        nudged = 0
         while pending and round_i < int(lc.get("tool_rounds", 3)):
             round_i += 1
             results = []
@@ -1020,6 +1042,8 @@ class LiveEngine:
                 r = fastcore.run_tool(nm, args, self.cfg)
                 results.append(r)
                 all_steps.append({"tool": nm, "args": args})
+                if nm not in fastcore.READ_ONLY_TOOLS:
+                    acted = True
                 if os.environ.get("VP_DEBUG"):
                     self._dbg("tool", nm, args, r)
             all_results.extend(results)
@@ -1050,10 +1074,43 @@ class LiveEngine:
                     for i, c in enumerate(next_calls[:2])]})
                 pending = next_calls[:2]
                 continue
+            # 只读工具到此为止、还没真动手：推它一把（最多 2 次），别让它用「弄好了」收尾
+            if must_act and not acted and nudged < 2:
+                nudged += 1
+                msgs.append({
+                    "role": "user",
+                    "content": "你刚才只看了窗口，还没有真的动手。用户要的是操作，请现在调用"
+                               "动作工具（click 用 ref=编号 / type_text / press_key / hotkey）"
+                               "把这件事做掉；已经拿到控件清单就别再看，直接点对应编号。",
+                })
+                try:
+                    _full, meta3 = llm_stream(
+                        self.cfg, "", lambda s: None, deadline=deadline, cancel=cancel,
+                        model=lc["model"], tools=fastcore.TOOL_SCHEMA, messages=msgs)
+                    m3 = meta3 or {}
+                    next_calls = list(m3.get("tool_calls") or [])
+                    next_msg2 = (m3.get("full") or "").strip()
+                    if next_calls:
+                        msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                            {"id": f"call_{len(all_results) + i}", "type": "function",
+                             "function": {"name": c.get("name"),
+                                          "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False)}}
+                            for i, c in enumerate(next_calls[:2])]})
+                        pending = next_calls[:2]
+                        continue
+                    if next_msg2:
+                        next_msg = next_msg2
+                except Exception as e:
+                    rec["tool_error"] = str(e)[:120]
             if next_msg:
                 final_text = next_msg
                 break
             break
+        # 守卫结果：用户要操作、但整轮只读 → 不许说「弄好了」，如实说没做成
+        rec["acted"] = acted
+        rec["must_act"] = must_act
+        if must_act and not acted:
+            rec["no_action"] = True
         rec["path"] = "llm-tool"
         rec["tools"] = [{"name": c.get("name"), "args": c.get("arguments"),
                          "ok": all_results[i].get("ok") if i < len(all_results) else None}
@@ -1065,6 +1122,10 @@ class LiveEngine:
         rep = final_text.strip()
         if not rep:
             rep = self._tools_reply(pending or calls[:3], all_results[-len(pending or calls[:3]):], ok_all)
+        # 守卫兜底：用户要操作、但整轮只读了窗口（没真动手）→ 不能用模型那句「弄好了」骗人
+        if must_act and not acted:
+            rep = "我看了窗口，但还没动手点到——你再说一遍刚才那句，我直接点。"
+            rec["reply_overridden"] = True
         # 学会这次的做法：下次同类指令本地直接跑，不用再问模型
         if ok_all and all_steps and not self.quiet and use_skill_learn:
             try:
