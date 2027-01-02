@@ -176,11 +176,27 @@ def find(text: str, min_score: float = 0.86):
 
     命中要求：整句套模板能完全匹配（换词也算），或骨架相似度 >= min_score 且固定字够多。
     """
+    import fastcore
     d = load()
     best = (0.0, None, {})
     for sk in d.get("skills") or []:
         skel = sk.get("skel") or ""
         if not skel:
+            continue
+        # A 修订版：旧技能不兼容（固定 ref 点击 / 已下线工具）→ 不命中（让它走模型重学）
+        _bad = False
+        for _st in sk.get("steps") or []:
+            _tools = _tool_set(_st.get("tool"), _st.get("args") or {})
+            if any(t in _TOOL_RETIRED or t in _VOLATILE_SKILL_TOOLS or
+                   _migrate_tool(t) not in getattr(fastcore, "ALLOWED_TOOLS", ())
+                   for t in _tools):
+                _bad = True
+                break
+            _nm = _migrate_tool(_st.get("tool"))
+            if _nm == "click" and (_st.get("args") or {}).get("ref") not in (None, ""):
+                _bad = True
+                break
+        if _bad:
             continue
         # 1) 严格：骨架当正则，换掉槽位后整句要对得上
         pat = re.escape(_key(skel))
@@ -247,6 +263,54 @@ _INTENT_WORDS = ("打开", "开一下", "启动", "运行", "搜索", "搜一下
                  "截图", "读", "列出", "设置", "调", "找", "关")
 
 
+# A 修订版：旧工具名 → 新工具名（读旧技能时兼容；新学的一律用新名）
+_TOOL_ALIASES = {"look_window": "look", "read_screen": "screenshot"}
+# 已下线且没有等价物的旧工具：含它的技能直接不认（避免拿 look 冒充「读文字」）
+_TOOL_RETIRED = ("read_window_text",)
+
+
+def _migrate_tool(name: str) -> str:
+    return _TOOL_ALIASES.get(str(name or ""), str(name or ""))
+
+
+def _tool_set(tool: str, args: dict) -> set:
+    """这个步骤实际会用到哪些工具（含参数里嵌套的旧型 steps[].tool）。"""
+    out = {str(tool or "")}
+    for st in (args or {}).get("steps") or []:
+        if isinstance(st, dict):
+            out.add(str(st.get("tool") or ""))
+    return out
+
+
+def _migrate_step(st: dict) -> dict:
+    """把旧技能步骤迁移到新工具名（含参数里嵌套的 steps）。"""
+    nm = _migrate_tool(st.get("tool"))
+    args = dict(st.get("args") or {})
+    sub = args.get("steps")
+    if isinstance(sub, list):
+        args["steps"] = [_migrate_step(x) if isinstance(x, dict) else x for x in sub]
+    return {"tool": nm, "args": args}
+
+
+# 旧工具行为变了/含义不可信的整个技能不认：
+#   read_window_text：已下线
+#   screenshot：旧型 screenshot 是「整屏截图+问答」，被学成技能后每次原样截图念旧答案；
+#               新 screenshot 是视觉兜底（每任务 ≤3 次），凡是带它的技能一律不认
+#   desktop_apps / search：结果会变（桌面软件、搜索结果），学成技能会念旧结果
+_VOLATILE_SKILL_TOOLS = ("desktop_apps", "search", "screenshot")
+
+
+def _step_ok(name: str, args: dict, cfg=None) -> dict:
+    """技能里的步骤能不能在新执行层跑：
+    固定 ref 的 click、已下线的 read_window_text、不在白名单的旧工具 → 不认（丢弃该技能）。"""
+    nm = _migrate_tool(name)
+    if nm not in getattr(fastcore, "ALLOWED_TOOLS", ()):
+        return {"ok": False, "error": f"旧工具 {name} 已下线"}
+    if nm == "click" and (args or {}).get("ref") not in (None, ""):
+        return {"ok": False, "error": "固定 ref 的 click 不可靠"}
+    return fastcore.run_tool(nm, args or {}, cfg)
+
+
 def learn(text: str, steps: list, reply: str = "") -> dict | None:
     """把一次成功的「大模型步骤」学成技能。只学有实际动作的（>=1 步），
     已有同骨架（相似度 >=0.9）就更新步骤、保留 hits。
@@ -261,9 +325,18 @@ def learn(text: str, steps: list, reply: str = "") -> dict | None:
     raw = text or ""
     if not any(w in raw for w in _INTENT_WORDS):
         return None
-    # 只读型工具（read_screen / read_window_text / look_window / list_windows）单独组合也不算操作技能
-    if all(s.get("tool") in ("read_screen", "read_window_text", "look_window", "list_windows",
-                             "get_screen_info", "search") for s in steps):
+    # A 修订版：新工具名迁移（look_window→look 等），按迁移后的名字判「只读/有动作」
+    steps = [_migrate_step(st) for st in steps]
+    # 只读/易变型工具单独组合不算操作技能（结果会变，学了会念旧答案）
+    if all(s.get("tool") in ("screenshot", "look", "list_windows", "desktop_apps", "search")
+           for s in steps):
+        return None
+    # 带 screenshot 的技能不学（每次重新看，旧答案没意义）
+    if any("screenshot" in _tool_set(s.get("tool"), s.get("args") or {}) for s in steps):
+        return None
+    # 含 done 的步骤不学（done(reply=...) 里的汇报是当时的原话，换场景会说错）
+    steps = [st for st in steps if st.get("tool") != "done"]
+    if not steps:
         return None
     # 固定编号不可复用：click(ref="19") 只是「那一次」控件清单里的编号，换布局/换窗口就点到别处
     # （实测把「打开第二个对话框」学成 click ref 19，下次照样点错）。要学就学不靠编号的步骤。
@@ -354,7 +427,7 @@ def run(skill: dict, fill: dict, cfg: dict | None) -> list:
         if not nm:
             continue
         try:
-            r = fastcore.run_tool(nm, st.get("args") or {}, cfg)
+            r = fastcore.run_tool(_migrate_tool(nm), st.get("args") or {}, cfg)
         except Exception as e:
             r = {"ok": False, "tool": nm, "error": str(e)[:120]}
         res.append(r)

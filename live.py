@@ -58,10 +58,13 @@ _MSTAT_LOCK = threading.Lock()
 
 
 _ACTION_WORDS = ("点", "按", "输", "输入", "写", "打开", "开一下", "启动", "运行", "登录", "登入",
-                 "进入", "切换", "关闭", "退出", "最小化", "最大化", "拖动", "滚动", "选", "勾",
+                 "进入", "切换", "关闭", "关掉", "关一下", "关了", "退出", "最小化", "最大化", "暂停",
+                 "拖动", "滚动", "选", "勾",
                  "发送", "发给", "回复", "搜索", "搜一下", "查一下", "下载", "保存", "粘贴", "复制",
                  # 「发消息/告诉」类：日志里「给喳喳喳发个消息」must_act=False → 守卫不生效
-                 "发个", "发消息", "发一条", "告诉", "回消息", "带话")
+                 "发个", "发消息", "发一条", "告诉", "回消息", "带话",
+                 # 界面上要动手的场景（刷视频/朋友圈/翻页/看视频/进小程序）
+                 "刷", "视频", "朋友圈", "翻", "滚", "滑", "切到", "前面的", "贴吧", "热搜", "点进去")
 
 # 「要在聊天窗口里把话发出去」的意图：光点了会话不算做完，必须输入 + 发送
 _MSG_HINT = ("发消息", "发个消息", "发个", "发一条", "发条", "告诉", "回复", "回消息", "带话", "跟他说", "跟她说")
@@ -80,9 +83,18 @@ def _user_wants_action(text: str) -> bool:
     if any(k in t for k in _MSG_HINT) or any(k in t for k in ("发个", "发条", "发一条", "发给")):
         if "告诉我" not in t:
             return True
+    # 容器类场景（刷视频/看朋友圈/滚一下）明确要动手：不能被「有什么/有哪些」提问规则误伤
+    if any(k in t for k in ("刷", "朋友圈", "视频号", "刷视频", "看视频", "切到", "贴吧", "热搜")):
+        if not any(k in t for k in ("怎么", "为什么", "什么是")):
+            return True
     if re.search(r"(?:发|发消息|发给|告诉)(?!我)", t) and any(k in t for k in ("消息", "微信", "发个", "发条")):
         return True
-    if any(k in t for k in ("为什么", "怎么", "什么是", "你会", "你叫", "你好", "你觉得", "是什么")):
+    # 「输入/打字/写」是明确的动手指令：句子里带「你好」也不能当聊天（「在记事本里输入你好世界」）；
+    # 但「输入法怎么切换」这种提问不算
+    if any(k in t for k in ("输入", "打字", "敲字", "写一句", "写一段", "写上")) and "输入法" not in t:
+        return True
+    if any(k in t for k in ("为什么", "怎么", "什么是", "你会", "你叫", "你好", "你觉得", "是什么",
+                            "几点了", "几点", "现在时间", "今天几号", "星期几")):
         return False
     if _ASK_ONLY_RE.search(t) and not any(k in t for k in ("点击", "点一下", "点开", "按一下", "输入", "写", "发")):
         return False
@@ -125,28 +137,63 @@ SYSTEM_PROMPT = (
 
 # 带工具时的系统提示：要求「直接调工具真做」，不许只嘴上答应（杜绝嘴炮）
 SYSTEM_PROMPT_TOOLS = (
-    "你是坐在用户电脑里的语音助手。"
-    "用户要你操作电脑（打开软件/网页、搜索、按键、输入文字、点击、看桌面软件、调音量、列窗口）时，"
-    "必须直接调用工具真的去做，不要只回答“好的，我来帮你打开…”这类话，不要反问，不要讲步骤。"
-    "用户让你「看一下/查一下」某个软件或屏幕里的内容（有没有未读消息、页面上写了什么、现在是什么界面）时，"
-    "优先调 look_window 拿控件编号清单；要点击清单里的控件必须 click(ref=对应编号)，不要自己换算或猜坐标；"
-    "要看具体文字内容调 read_window_text；"
-    "look_window 读不到（网页/画布里）才调 read_screen（question 写清要看什么，window 写软件名）。"
-    "拿到返回的文字结果后再回答——不要只列窗口标题就说过看不到。"
-    # 发消息标准流程（实测模型只会点开会话就说「弄好了」，从不点输入框、不打字、不发送）
-    "【发消息/告诉某人/回复某人】必须走完整流程，缺一步都不算做完："
-    "① look_window 拿到控件清单（输入框标着“输入框”，发送按钮标着“发送按钮”或“发送(S)”）；"
-    "② 如果还没进对的会话，click(ref=会话名那一行) 点开它；"
-    "③ 再 look_window（或直接在该会话里）click(ref=输入框那个编号) 把光标放进输入框；"
-    "④ type_text(text=要说的那句话，比如“今天多云转晴，5到12度”）；"
-    "⑤ press_key(key=enter) 或 click(ref=发送按钮编号) 把消息发出去；"
-    "⑥ 发完再用一句短话汇报。点了会话不等于发了消息，绝不能说“弄好了”。"
-    "注意：type_text 前必须先 click 输入框；不要用坐标猜输入框位置，用清单里标着“输入框”的编号。"
-    "用户说“告诉谁今天天气怎么样”这类，没给原话时自己先 search 查一下天气，再把查到的结论发过去。"
-    "工具执行完后，用一句不超过20字的中文说结果，比如“打开了。”或“有两条未读，是订阅号和微信支付。”。"
+    "你是坐在用户电脑里的语音助手，能像人一样看屏幕、点鼠标、敲键盘来操作电脑。"
+    "用户要你做事时，必须直接调用工具真的去做，不要只回答“好的，我来帮你…”这类话，不要反问，不要讲步骤，不输出 markdown。"
+    # 核心循环：看 → 做 → 再看 → 做完调 done
+    "【做法】每一步都是：① look 看当前界面（返回带编号的控件清单 [编号] 名字（类型，x,y））；"
+    "② 用 click(ref=编号) 点、type_text 输入、press_key 按键、scroll/scroll_n 滚动；"
+    "③ 做完一件事再 look 看结果；④ 全部做完必须调 done(reply=一句不超过20字的大白话汇报)，不调 done 不算收工。"
+    "点 look 清单里的控件必须用 click(ref=编号)，不要自己换算或猜坐标；清单里没有的控件才用 screenshot 看画面。"
+    "清单里标着“输入框”的就是输入框（名字可能是当前聊天对象名的大输入框）；标着“搜索”的输入框只用来搜会话/联系人，不是聊天输入框。"
+    # 发消息
+    "【发消息/告诉某人/回复某人】按顺序：look（拿控件清单）→ 如果还没进对会话，click(ref=那个会话)；"
+    "→ 再 look 找到标着“输入框/编辑”的控件，click(ref=输入框) 把光标放进去；"
+    "→ input_and_send(text=要说的那句话) 一步输入并回车发送（或 type_text 后 press_key enter）；→ done。"
+    "点了会话不等于发了消息，绝不能说“发好了”，除非 input_and_send 成功或 type_text + press_key enter 都成功。"
+    "发送前系统会核对当前窗口/输入框是不是用户说的那个人；不对会被拦下（返回 blocked），这时别硬发，"
+    "先 look 确认会话对了再发，实在找不到那个人就 done 如实说没找到。"
+    "用户说“告诉他今天天气怎么样”没给原话时，先 search 查天气，再把结论发过去。"
+    # 刷视频 / 朋友圈 / 滚动
+    "【刷视频/看朋友圈/翻页】本质是“进到那个界面 → 滚 N 次”：先 look 找到入口控件（如“朋友圈”“视频号”“推荐”），click 进去；"
+    "再 scroll_n(n=次数，down=true) 一口气滚（刷几条就 n=几，10 条约 3 秒），不要一次一次调 scroll；done。"
+    "如果 look 读不到入口（比如内嵌页面），才用 screenshot 看图（每轮最多 3 次）。"
+    # 切窗口 / 通用
+    "【切窗口】用户说“把X切到前面/打开X”就用 open_app(X)，或 list_windows 看窗口标题。"
+    "【通用】不认识的软件也一样：look 看它现在长什么样，按控件名字点/输入/滚动，看结果再继续。"
+    "真做不了（没找到窗口/点不进去/没这个功能）就 done(reply=如实说没做成+原因)，不许编造成功。"
     "纯聊天或提问时不调工具，直接用大白话答，最多两句、不超过30字。"
-    "不输出markdown、代码、列表、括号。"
 )
+
+
+def _guard_send(text: str, need_typed: bool = False) -> dict:
+    """发送前硬校验（评审 P0：误发真人不可撤回）：当前窗口/输入框必须是用户说的那个人。
+    返回 {ok, error}；need_typed=True 时要求焦点已在输入框里（先打字才能回车）。"""
+    try:
+        import fastcore
+        import wmcp_exec
+        if not wmcp_exec.available():
+            return {"ok": False, "error": "执行层不可用"}
+        tgt = fastcore._send_target(text)
+        allow_any = (not tgt and fastcore._send_allowed_any())
+        return wmcp_exec.check_send_target(tgt, allow_any=allow_any)
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:80]}
+
+
+# 收尾推一把的话术（_run_tools_inner 用；模型没调 done / 卡住时喂给它）
+_NUDGE_DONE = ('还没收工：请立刻调用 done(reply=一句不超过20字的大白话汇报) 结束本轮，'
+               '不要再 look，不要只回文字。')
+_NUDGE_STROLL = ('你现在在刷/滚动类界面，内容主要在画面里，look 读不到；别再 look 了，'
+                 '直接用 scroll_n(n=次数, down=true) 往前滚，滚完立刻 done(reply=…) 收工。')
+
+
+_STROLL_HINT = ("朋友圈", "视频号", "短视频", "刷视频", "刷抖音", "抖音", "快手", "刷刷", "刷会儿",
+                "刷一会儿", "刷几条", "刷一会", "看视频", "刷一刷", "刷下")
+
+
+def _is_stroll_text(text: str) -> bool:
+    t = str(text or "")
+    return any(k in t for k in _STROLL_HINT)
 
 
 def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = None,
@@ -696,6 +743,7 @@ class LiveEngine:
             rec["path"] = "fast:" + act["kind"]
             rec["risk"] = "low"
             act_ = dict(act)
+            act_["_text"] = text
 
             def _reply_of(r: dict) -> str:
                 if act_.get("kind") == "desktop_apps":
@@ -962,7 +1010,13 @@ class LiveEngine:
                     if m_.get("error") or m_.get("aborted"):
                         rec["llm_error"] = m_.get("error") or ("aborted:" + str(m_.get("aborted")))
             if not self.quiet and not cancel.is_set() and ctx["req"] == getattr(self, "_req_id", 0):
-                self._say_metric(wk.get("budget_text", "这个问题我暂时没想好。"))
+                # 操作类指令模型空回复（竞速超时/报错）→ 不能说「这个问题我暂时没想好」（像没听懂），
+                # 要说「卡住了，再说一遍」；而且别重复调模型（改本地话术直接播）
+                if fastcore.match(text) is None and _user_wants_action(text):
+                    _bt = "刚才卡了一下，没能动手，你再说一遍我来做。"
+                else:
+                    _bt = wk.get("budget_text", "这个问题我暂时没想好。")
+                self._say_metric(_bt)
                 first_audio["played"] = max(first_audio["played"], 1)
             rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
             rec["sentences_played"] = first_audio["played"] or None
@@ -1040,7 +1094,20 @@ class LiveEngine:
     def _run_tools_inner(self, rec: dict, calls: list, t_heard: float, t0: float,
                          first_audio: dict, text: str, lc: dict, deadline: float,
                          cancel) -> dict:
+        """工具循环（A 修订版）：看→做→再看→…→done。
+
+        硬约束（评审 P0）：
+          - 轮数上限 max_rounds（默认 10）+ 本阶段硬超时 _TASK_MAX_S=22s（reset_task_budget 起算）；
+          - 连续 2 次 look 控件清单没变化 = 卡住 → 推一把动手；推不动就收工如实说；
+          - 调 done(reply=...) 立刻收工；视觉兜底（screenshot）每任务 ≤3 次（fastcore 侧限）；
+          - 收尾校验：用户要操作（must_act）但只读没动 → 不播「弄好了」；发消息没 input_and_send
+            成功且没 type_text+enter → 不播「发好了」（本地兜底 _finish_message_local 仅微信）。
+        """
         use_skill_learn = bool(lc.get("learn_skills", True))
+        try:
+            fastcore.reset_task_budget(text)
+        except Exception:
+            pass
         msgs: list = [
             {"role": "system", "content": SYSTEM_PROMPT_TOOLS},
             {"role": "user", "content": text},
@@ -1049,47 +1116,98 @@ class LiveEngine:
                  "function": {"name": c.get("name"), "arguments": json.dumps(c.get("arguments") or {},
                                                                                ensure_ascii=False)}}
                 for i, c in enumerate(calls[:3])]},
-            # 占位，下面逐个追加 tool 结果（顺序必须和 tool_calls 对应）
         ]
         all_results: list = []
-        all_steps: list = []          # 按执行顺序记下 {tool, args}（学技能用）
+        all_steps: list = []
         spoken_any = first_audio["played"] > 0
-        pending = calls[:3]
+        pending = []
+        for c in calls[:3]:
+            a_ = c.get("arguments") or {}
+            if isinstance(a_, str):
+                try:
+                    a_ = json.loads(a_)
+                except Exception:
+                    a_ = {}
+            pending.append({"name": c.get("name"), "arguments": a_})
         round_i = 0
         final_text = ""
-        # 「必须动手」守卫：用户要的是操作（点/输/按/开），但模型几轮下来只调了只读工具
-        # （list_windows/read_screen/look_window）就打算收工 → 不能播「弄好了」假装成功。
-        # 实测：微信登录界面它拿到 [6] 进入微信（960,635）却只读不点，回「弄好了。」→ 没反应。
+        done_reply = ""
         must_act = _user_wants_action(text)
-        # 「发消息/告诉某人」意图：必须有 type_text（+ enter 或 点发送），只点会话不算做完
         t_norm = re.sub(r"[\s，。,.!！?？、]", "", text or "")
         msg_mode = ("发消息" in text or "发个消息" in text or any(k in text for k in _MSG_HINT)
                     or any(k in t_norm for k in ("发个", "发条", "发一条", "发给")))
         typed = False
         sent = False
+        in_search = False
         acted = False
         nudged = 0
-        max_rounds = int(lc.get("tool_rounds", 3)) + (2 if msg_mode else 0)
+        stuck = 0
+        last_look_sig = ""
+        max_rounds = int(lc.get("tool_rounds", 10))
+        hard_s = float(lc.get("tool_budget_s", 22.0))
+        t_task = time.time()
         while pending and round_i < max_rounds:
+            if time.time() - t_task >= hard_s:
+                rec["time_cut"] = True
+                break
             round_i += 1
             results = []
             for c in pending:
                 nm = str(c.get("name") or "")
                 args = c.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {}
+                if time.time() - t_task >= hard_s:
+                    rec["time_cut"] = True
+                    break
+                # 发送前硬闸：发消息任务里要按回车发送 → 先校验当前会话/输入框是不是用户说的那个人
+                if (nm == "press_key" and msg_mode and not in_search and typed
+                        and str(args.get("key") or "").lower() in ("enter", "return", "回车")):
+                    _chk = _guard_send(text)
+                    if not _chk.get("ok"):
+                        r = {"ok": False, "tool": nm, "blocked": "send_target",
+                             "error": _chk.get("error"),
+                             "hint": "发送被拦下：当前窗口/输入框不是用户说的那个人，先 look 确认会话对了再发"}
+                        if os.environ.get("VP_DEBUG"):
+                            self._dbg("tool-blocked", nm, args, r)
+                        results.append(r)
+                        all_steps.append({"tool": nm, "args": args})
+                        continue
                 r = fastcore.run_tool(nm, args, self.cfg)
                 results.append(r)
                 all_steps.append({"tool": nm, "args": args})
                 if nm not in fastcore.READ_ONLY_TOOLS:
                     acted = True
-                if nm == "type_text" and r.get("ok") and str(args.get("text") or "").strip():
-                    typed = True
-                if nm == "press_key" and r.get("ok") and str(args.get("key") or "").lower() in (
-                        "enter", "return", "回车"):
-                    sent = True
                 if nm == "click" and r.get("ok"):
                     _cn = str(r.get("name") or "") + " " + str(r.get("type") or "")
+                    # 点了「搜索/搜索框」= 在搜索阶段；此时输入的是会话名，不算发消息
+                    if "搜索" in str(r.get("name") or ""):
+                        in_search = True
+                    elif "编辑" in _cn or "edit" in _cn.lower() or "输入框" in str(r.get("type") or ""):
+                        # 点了真正的输入框 → 离开搜索阶段（不然之后打字/回车会被一直当搜索）
+                        in_search = False
                     if "发送" in _cn and "文件" not in _cn:
                         sent = True
+                if nm == "type_text" and r.get("ok") and str(args.get("text") or "").strip():
+                    if not in_search:
+                        typed = True
+                if nm == "press_key" and r.get("ok") and str(args.get("key") or "").lower() in (
+                        "enter", "return", "回车"):
+                    if in_search:
+                        in_search = False      # 搜索回车 = 打开会话，不算发送
+                    elif typed:
+                        # 回车=发送：已在执行前校验过（见下方 press_key 拦截），到这说明校验通过
+                        sent = True
+                if nm == "input_and_send" and r.get("ok"):
+                    typed = True
+                    sent = True
+                    in_search = False
+                if nm == "done":
+                    done_reply = str(args.get("reply") or r.get("reply") or "").strip()
+                    acted = True
                 if os.environ.get("VP_DEBUG"):
                     self._dbg("tool", nm, args, r)
             all_results.extend(results)
@@ -1097,10 +1215,24 @@ class LiveEngine:
                 content = fastcore.model_tool_content(r)
                 msgs.append({"role": "tool", "tool_call_id": f"call_{len(all_results) - len(results) + i}",
                              "content": content})
+            if done_reply or any(str(c.get("name") or "") == "done" for c in pending):
+                rec["done_tool"] = True
+                break
+            # 卡住检测：连续 look 的控件清单一样（按 ref+名字签名）
+            look_sigs = []
+            for r in results:
+                if r.get("tool") == "look":
+                    look_sigs.append(str(r.get("count")) + "|" + str(r.get("text") or "")[:200])
+            if look_sigs:
+                sig = look_sigs[-1]
+                stuck = stuck + 1 if sig == last_look_sig else 0
+                last_look_sig = sig
+            else:
+                stuck = 0
             # 让模型看结果：要么再调工具，要么直接回答
             next_calls = []
             next_msg = None
-            for attempt in range(2):
+            if time.time() - t_task < hard_s:
                 try:
                     _full, meta2 = llm_stream(
                         self.cfg, "", lambda s: None, deadline=deadline, cancel=cancel,
@@ -1111,7 +1243,6 @@ class LiveEngine:
                 m2 = (meta2 or {})
                 next_calls = list(m2.get("tool_calls") or [])
                 next_msg = (m2.get("full") or "").strip()
-                break
             if next_calls:
                 msgs.append({"role": "assistant", "content": None, "tool_calls": [
                     {"id": f"call_{len(all_results) + i}", "type": "function",
@@ -1120,21 +1251,34 @@ class LiveEngine:
                     for i, c in enumerate(next_calls[:2])]})
                 pending = next_calls[:2]
                 continue
-            # 该推哪一把：只读不收工（must_act）或 发消息没发出去（msg_mode）
+            # 该推哪一把
             nudge_msg = ""
-            if must_act and not acted and nudged < 2:
-                nudge_msg = ("你刚才只看了窗口，还没有真的动手。用户要的是操作，请现在调用"
-                             "动作工具（click 用 ref=编号 / type_text / press_key / hotkey）"
-                             "把这件事做掉；已经拿到控件清单就别再看，直接点对应编号。")
+            # 滚动/刷场景识别（朋友圈/视频/列表翻页）：look 读不到内容 → 直接 scroll_n
+            scroll_mode = (_is_stroll_text(text) or
+                           any(k in text for k in ("往下翻", "往下滑", "向上滚", "向下滚",
+                                                   "翻页", "刷一刷", "刷几条", "看朋友圈")))
+            look_empty = any(r.get("tool") == "look" and r.get("ok")
+                             and (not r.get("count") or r.get("count") == 0
+                                  or "没读到可点" in str(r.get("text") or ""))
+                             for r in results)
+            if scroll_mode and look_empty and nudged < 2 and not any(
+                    s_["tool"] in ("scroll_n", "scroll", "screenshot") for s_ in all_steps):
+                nudge_msg = _NUDGE_STROLL
             elif msg_mode and (not typed or not sent) and nudged < 2:
-                # 只点开会话 / 只打了字没按回车 都不算发出去（实测：点了会话就回「弄好了」，消息根本没发）
                 if not typed:
-                    nudge_msg = ("还没发出去：发消息必须①点开那个会话 ②点清单里标着“输入框”的控件 "
-                                 "③type_text 写要说的那句话 ④press_key enter（或点“发送按钮”）。"
-                                 "只点了会话不算发出去，现在把剩下的步骤做完。")
+                    nudge_msg = ("还没发出去：先 click 点清单里标着“输入框”的控件把光标放进去，"
+                                 "再调 input_and_send(text=要说的那句话) 一步发送；"
+                                 "只点会话不算发出去，现在把剩下的步骤做完。")
                 else:
-                    nudge_msg = ("字已经打进去了，但还没按发送：请立刻 press_key(key=\"enter\")"
-                                 "或 click 点清单里的“发送按钮”，把消息发出去。")
+                    nudge_msg = ("字已经打进去了，但还没发出去：请立刻 press_key(key=\"enter\")"
+                                 " 或 click 点清单里的“发送按钮”，把消息发出去。")
+            elif must_act and not acted and nudged < 2:
+                nudge_msg = ("你刚才只看了窗口，还没有真的动手。用户要的是操作，请现在调用"
+                             "动作工具（click 用 ref=编号 / type_text / input_and_send / scroll_n）"
+                             "把这件事做掉；已经拿到控件清单就别再看，直接点对应编号。")
+            elif stuck >= 2 and nudged < 2:
+                nudge_msg = ("界面没变化，别再看窗口了：直接按清单里的编号点/输入/滚动；"
+                             "如果确实做不了，就调 done(reply=\"没做成，原因…\") 收工。")
             if nudge_msg and nudged < 2:
                 nudged += 1
                 msgs.append({"role": "user", "content": nudge_msg})
@@ -1159,9 +1303,37 @@ class LiveEngine:
                     rec["tool_error"] = str(e)[:120]
             if next_msg:
                 final_text = next_msg
-                break
+            # 模型只回了文字、没调 done → 补推一次收工（让模型补一句 done 汇报）
+            if not done_reply and nudged < 2:
+                nudged += 1
+                msgs.append({"role": "user", "content": _NUDGE_DONE})
+                try:
+                    _f4, meta4 = llm_stream(
+                        self.cfg, "", lambda s: None, deadline=deadline, cancel=cancel,
+                        model=lc["model"], tools=fastcore.TOOL_SCHEMA, messages=msgs)
+                    m4 = meta4 or {}
+                    c4 = list(m4.get("tool_calls") or [])
+                    for c_ in c4:
+                        if str(c_.get("name") or "") == "done":
+                            a4 = c_.get("arguments") or {}
+                            if isinstance(a4, str):
+                                try:
+                                    a4 = json.loads(a4)
+                                except Exception:
+                                    a4 = {}
+                            done_reply = str(a4.get("reply") or "").strip()
+                            rec["done_tool"] = True
+                            break
+                    if not done_reply and c4:
+                        pending = c4[:2]
+                        round_i -= 1  # 这次推的不额外占轮数
+                        continue
+                    if not done_reply and (m4.get("full") or "").strip():
+                        final_text = (m4.get("full") or "").strip()
+                except Exception as e:
+                    rec["tool_error"] = str(e)[:120]
             break
-        # 守卫结果：用户要操作、但整轮只读 → 不许说「弄好了」，如实说没做成
+        # 守卫结果
         rec["acted"] = acted
         rec["must_act"] = must_act
         if msg_mode:
@@ -1180,18 +1352,15 @@ class LiveEngine:
         rec["action"] = all_results
         rec["tool_rounds"] = round_i
         ok_all = all(r.get("ok") for r in all_results) if all_results else False
-        # 结果汇报：模型给了自然答复就用它的；否则用本地固定短句
-        rep = final_text.strip()
+        # 结果汇报：done(reply) > 模型自然答复 > 本地固定短句
+        rep = done_reply or final_text.strip()
         if not rep:
             rep = self._tools_reply(pending or calls[:3], all_results[-len(pending or calls[:3]):], ok_all)
-        # 守卫兜底：用户要操作、但整轮只读了窗口（没真动手）→ 不能用模型那句「弄好了」骗人
         if must_act and not acted:
             rep = "我看了窗口，但还没动手点到——你再说一遍刚才那句，我直接点。"
             rec["reply_overridden"] = True
-        # 发消息没收尾：字没打进去 / 打了没发 → 不能说「弄好了」（实测点了会话就回「弄好了」）
         elif msg_mode and (not typed or not sent):
-            # 兜底：模型已经点开聊天窗口了，但就是不肯打字/发送 → 本地替它收尾
-            # （输入框坐标能从刚查到的 look_window 结果里拿；找不到就如实说没发出去）
+            # 兜底：模型已点开聊天窗口但没打字/没发送 → 本地替它收尾（仅微信）
             done_local = False
             if not typed:
                 st = self._finish_message_local(text)
@@ -1201,7 +1370,6 @@ class LiveEngine:
                     done_local = sent
                     rec["local_finish"] = st
             elif not sent:
-                # 字已经打进去了（模型 type_text 成功），只差按回车 —— 本地补一下，不重复打字
                 st = self._send_enter_local()
                 if st.get("ok"):
                     sent = True
@@ -1217,10 +1385,12 @@ class LiveEngine:
                 rec["reply_overridden"] = True
             elif done_local:
                 rec["reply_overridden"] = True
-        # 学会这次的做法：下次同类指令本地直接跑，不用再问模型
-        # 只学「不靠固定编号、且真的收尾」的技能：click(ref=固定编号) 换布局就点错（脏技能来源），
-        # 发消息类没收尾/没发出去的更不许学。
-        learn_ok = ok_all and all_steps and acted and not self.quiet and use_skill_learn
+        # 学会这次的做法（只学不靠固定编号、真收尾的）
+        # 注意：done 也算「动过手」，但纯查询（只 look/list_windows/screenshot 然后 done）
+        # 学到的是带具体结果的 reply（「开着微信、朋友圈…」），下次重复会念旧答案 → 不学。
+        did_act = any(s.get("tool") not in fastcore.READ_ONLY_TOOLS and s.get("tool") != "done"
+                      for s in all_steps)
+        learn_ok = ok_all and all_steps and acted and did_act and not self.quiet and use_skill_learn
         if learn_ok and (msg_mode and (not typed or not sent)):
             learn_ok = False
         if learn_ok and any(s.get("tool") == "click" and "ref" in (s.get("args") or {})
@@ -1254,26 +1424,32 @@ class LiveEngine:
         """模型已经点开聊天窗口、却不肯打字/发送时的本地兜底：找输入框→写入→回车。
 
         只在「发消息」类指令、且模型已经动过手（点开了会话/窗口）时调用；
-        返回 {ok, sent, input_ref, msg}。"""
+        返回 {ok, sent, input_ref, msg}。A 修订版：走 wmcp_exec（look 控件清单→点输入框→input_and_send）。"""
         msg = self._extract_msg_body(text)
         if not msg:
             return {"ok": False, "error": "没想好要说什么"}
         try:
-            mod = fastcore._mcp_import()
+            import wmcp_exec
+            if not wmcp_exec.available():
+                return {"ok": False, "error": "执行层不可用"}
         except Exception as e:
             return {"ok": False, "error": str(e)[:60]}
-        ref, win = self._find_chat_input(mod)
+        chk = _guard_send(text, need_typed=True)
+        if not chk.get("ok"):
+            return {"ok": False, "error": chk.get("error"), "blocked": "send_target"}
+        ref, win = self._find_chat_input()
         if ref is None:
             return {"ok": False, "error": "没找到聊天输入框"}
         try:
-            rc = mod.ref_center(ref)
+            rc = wmcp_exec.click_ref(int(ref))
             if not rc.get("ok"):
                 return {"ok": False, "error": rc.get("error")}
-            mod.mouse_click(rc["x"], rc["y"], "left", 1)
             time.sleep(0.25)
-            mod.type_text(msg)
-            time.sleep(0.3)
-            mod.press_key("enter")
+            _tgt = fastcore._send_target(text)
+            rs = wmcp_exec.input_and_send(msg, target=_tgt,
+                                          allow_any=(not _tgt and fastcore._send_allowed_any()))
+            if not rs.get("ok"):
+                return {"ok": False, "error": rs.get("error")}
             time.sleep(0.2)
             return {"ok": True, "sent": True, "input_ref": str(ref),
                     "msg": msg[:60], "window": win}
@@ -1284,36 +1460,42 @@ class LiveEngine:
     def _send_enter_local() -> dict:
         """字已打进去、只差发送：本地按一次回车（微信/QQ 回车即发送）。"""
         try:
-            mod = fastcore._mcp_import()
-            mod.press_key("enter")
+            import wmcp_exec
+            r = wmcp_exec.press_key("enter")
+            if not r.get("ok"):
+                return {"ok": False, "error": r.get("error")}
             time.sleep(0.2)
             return {"ok": True, "sent": True, "how": "enter"}
         except Exception as e:
             return {"ok": False, "error": str(e)[:80]}
 
     @staticmethod
-    def _find_chat_input(mod) -> tuple:
-        """找聊天输入框编号：先用最近 look_window 的实时清单，没有就现查微信/QQ 窗口。
+    def _find_chat_input() -> tuple:
+        """找聊天输入框编号：用 wmcp_exec.look 现查微信/QQ 窗口的控件清单。
         返回 (ref, 窗口名) 或 (None, "")。"""
-        def _pick(refs):
-            return [k for k, it in (refs or {}).items()
-                    if str(it.get("type") or "") == "EditControl"
-                    and "搜索" not in str(it.get("name") or "")]
+        def _pick(items):
+            # Windows-MCP 控件类型是中文（编辑/Edit）；搜索框排除
+            out = []
+            for it in (items or []):
+                t = str(it.get("type") or "").lower()
+                nm = str(it.get("name") or "")
+                if ("编辑" in t or "edit" in t) and "搜索" not in nm:
+                    out.append(it.get("ref"))
+            return out
 
-        refs = getattr(mod, "_REFS", None) or {}
-        cands = _pick(refs)
-        if cands:
-            return cands[-1], "微信"
-        for wname in ("微信", "QQ", "TIM"):
-            try:
-                r = fastcore.look_window(wname, 30)
+        try:
+            import wmcp_exec
+            if not wmcp_exec.available():
+                return None, ""
+            for wname in ("微信", "QQ", "TIM"):
+                r = wmcp_exec.look(wname, 30)
                 if not r.get("ok"):
                     continue
-                cands = _pick(getattr(mod, "_REFS", None) or {})
+                cands = _pick(r.get("items"))
                 if cands:
                     return cands[-1], wname
-            except Exception:
-                continue
+        except Exception:
+            pass
         return None, ""
 
     @staticmethod

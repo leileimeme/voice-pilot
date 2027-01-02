@@ -41,13 +41,18 @@ def main() -> int:
     for t in ("打开微信然后看一下有没有未读的消息", "打开记事本并且输入一段文字"):
         ok &= check(f"复合交给模型: {t}", fastcore.match(t) is None)
     ok &= check("普通单命令仍快路径", (fastcore.match("打开记事本") or {}).get("kind") == "open_app")
-    # C 工具白名单里有眼睛，且只读工具不触发本地动作
+    # C 工具白名单（A 修订版）：look 看控件清单 / screenshot 视觉兜底 / click 支持 ref
     names = [x["function"]["name"] for x in fastcore.TOOL_SCHEMA]
-    ok &= check("有 read_screen", "read_screen" in names)
-    ok &= check("有 read_window_text", "read_window_text" in names)
-    ok &= check("有 look_window（控件清单）", "look_window" in names)
+    ok &= check("有 look（控件清单）", "look" in names)
+    ok &= check("有 screenshot（视觉兜底）", "screenshot" in names)
+    ok &= check("有 scroll_n（滚动原语）", "scroll_n" in names)
+    ok &= check("有 input_and_send（输入并发送）", "input_and_send" in names)
+    ok &= check("有 done（收工标志）", "done" in names)
     ok &= check("click 支持 ref", "ref" in fastcore.TOOL_SCHEMA[[x["function"]["name"] for x in fastcore.TOOL_SCHEMA].index("click")]["function"]["parameters"]["properties"])
-    ok &= check("工具数=13", len(names) == 13, str(len(names)))
+    ok &= check("工具数=16", len(names) == 16, str(len(names)))
+    # 高危工具一律不许在白名单里（评审 P0）
+    for danger in ("powershell", "PowerShell", "registry", "Registry", "filesystem", "FileSystem", "process", "Process"):
+        ok &= check(f"白名单不含高危 {danger}", danger not in names)
     ok &= check("只读工具不在可执行动作表", not any(n in fastcore._TOOL_ACTION
                                                     for n in fastcore.READ_ONLY_TOOLS
                                                     if n not in ("desktop_apps",)))

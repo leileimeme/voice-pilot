@@ -47,17 +47,22 @@ def main() -> int:
         ok &= check("回复换词", "林俊杰" in sm.fill_reply(sk, fill))
         # 3) 不同意图不命中
         ok &= check("不同意图不命中", sm.find("打开记事本")[0] is None)
-        # 4) 口语变体命中（的/了/看下）
+        # 4) 口语变体命中（的/了/看下）——A 修订版：用新工具名（read_window_text 已下线）
         sm.learn("打开微信然后看一下有没有未读的消息",
                  [{"tool": "open_app", "args": {"name": "微信"}},
-                  {"tool": "read_window_text", "args": {"window": "微信"}}])
+                  {"tool": "look", "args": {"window": "微信"}}])
         ok &= check("同句命中", sm.find("打开微信然后看一下有没有未读的消息")[0] is not None)
         ok &= check("口语变体命中", sm.find("打开微信，然后看下有没有未读消息")[0] is not None)
+        # 4.5) 已下线的旧技能（read_window_text / 固定 ref click）不再命中 → 走模型重学
+        sm.learn("打开微信然后读里面的文字内容",
+                 [{"tool": "open_app", "args": {"name": "微信"}},
+                  {"tool": "read_window_text", "args": {"window": "微信"}}])
+        ok &= check("旧 read_window_text 技能不命中", sm.find("打开微信然后读里面的文字内容")[0] is None)
         # 5) 同意图再学会覆盖、不重复堆
         n0 = sm.count()
         sm.learn("打开微信然后看一下有没有未读的消息",
                  [{"tool": "open_app", "args": {"name": "微信"}},
-                  {"tool": "read_window_text", "args": {"window": "微信"}}])
+                  {"tool": "look", "args": {"window": "微信"}}])
         ok &= check("同意图不重复", sm.count() == n0, f"{sm.count()} vs {n0}")
         # 6) 失败的技能会被忘掉
         sid = sm.find("打开微信然后看一下有没有未读的消息")[0]["id"]
@@ -73,12 +78,12 @@ def main() -> int:
         ok &= check("闲聊不学成技能", r is None and sm.find("今天天气怎么样")[0] is None)
         r = sm.learn("帮我写一段自我介绍", [{"tool": "search", "args": {"q": "自我介绍"}}])
         ok &= check("纯搜索问答不学成技能", r is None)
-        r = sm.learn("看看有哪些按钮", [{"tool": "look_window", "args": {"window": "记事本"}}])
+        r = sm.learn("看看有哪些按钮", [{"tool": "look", "args": {"window": "记事本"}}])
         ok &= check("只读步骤不学成技能", r is None)
         # 固定编号（click ref=14）不可复用：换布局就点错 → 不学
         r = sm.learn("打开记事本然后点一下文件菜单",
                      [{"tool": "open_app", "args": {"name": "记事本"}},
-                      {"tool": "look_window", "args": {"window": "记事本"}},
+                      {"tool": "look", "args": {"window": "记事本"}},
                       {"tool": "click", "args": {"ref": "14"}}])
         ok &= check("含固定编号 ref 不学", r is None)
         # 不靠编号的多步操作仍要学（回归别被闸误杀）

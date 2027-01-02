@@ -156,6 +156,8 @@ def main() -> int:
         ok &= check("发消息类没做完不学成技能", not r.get("learned"))
 
         # C2) 只打了字没按回车 → 也要被推 → 按了 enter 才算 sent
+        # 发送前校验是 P0 硬闸：测试里放行（真实校验在 tests/test_send_guard.py 单独测）
+        live._guard_send = lambda text, need_typed=False: {"ok": True, "title": "微信", "focus_name": "喳喳喳"}
         seq = [
             {"tool_calls": [{"name": "look_window", "arguments": {"window": "微信"}}], "full": ""},
             {"tool_calls": [{"name": "click", "arguments": {"ref": "2"}}], "full": ""},

@@ -22,7 +22,8 @@
 | `live.py` | 实时语音主循环：麦克风 VAD → ASR → 唤醒 → 路由（快路径 / 多步操作 / 大模型） |
 | `config/default.toml` | 全部可调参数（模型、音色、唤醒词、音量阈值、下载安全、硬件端口…）；`config/local.toml` 覆盖 |
 | `vp_config.py` | 读配置 + 启动校验 + 从 `~/.workbuddy/models.json` 自动取 key |
-| `fastcore.py` | 本地快路径（<10ms）：开应用（含注册表解析 exe、打开 Chrome）/ 列桌面软件 / 开网页 / 搜索 / 音量 / 锁屏 |
+| `fastcore.py` | 本地快路径（<10ms）：开应用（含注册表解析 exe、打开 Chrome）/ 列桌面软件 / 开网页 / 搜索 / 音量 / 锁屏 / 问时间；大模型工具循环的入口（`run_tool`）与发送目标解析 |
+| `wmcp_exec.py` | 执行层：隔离环境里的 Windows-MCP（UIA 控件清单 `look`、点击、输入、滚动、切前台）+ 发送前硬校验（防误发真人）+ 危险控件拒点 |
 | `voice_ops.py` | 多步操作：B 站搜博主 → 最新视频 → 下载（风险分级 + 二次确认 + 安全下载） |
 | `voice_core.py` / `tts_edge.py` / `tts_fast.py` / `audio_out.py` | 喇叭：预渲染 wav + 晓晓实时合成（常驻连接、缓存）+ SAPI 兜底 + winmm 低延迟播放（可打断） |
 | `tts_prerender.py` | 用 edge-tts 离线把 27 条固定短语渲染成晓晓 wav（音色/语速从配置读） |
@@ -66,7 +67,7 @@ python live.py --once "下载何同学的最新视频，确认"  # 同句确认�
 | 「Hey Buddy」+「打开记事本」 | 打开记事本 | 做完即播 <10ms |
 | 「谷歌浏览器」（只说名字也算）或「打开谷歌浏览器」 | 启动 Chrome（不是打开谷歌网站）；「打开谷歌」才是开网站 | 动作 ~1s（进程启动），播报 ~10ms |
 | 「打开QQ」「帮我开一下腾讯会议」 | 桌面快捷方式兜底启动（APPS 表没收录的软件也能开） | ~20ms |
-| 「按下回车」「输入你好」「点击屏幕中间」「列出当前有哪些窗口」 | 大模型调工具真做（白名单：open_app/open_url/search/desktop_apps/press_key/hotkey/type_text/click/list_windows/volume） | 1.2–1.8s（含模型） |
+| 「按下回车」「输入你好」「点击屏幕中间」「看看现在屏幕上开了哪些窗口」「把记事本窗口最大化」「把记事本关掉」 | 大模型工具循环（看→做→done）。16 个白名单工具：open_app/open_url/search/desktop_apps/volume + look/click/type_text/press_key/hotkey/scroll/scroll_n/input_and_send/list_windows/screenshot + done。无 powershell/registry/文件/进程工具 | 2–15s（含模型与多轮工具） |
 | 「看一下桌面上有哪些软件」 | 数用户桌面 + 公共桌面的软件快捷方式，自然汇报「桌面上有：Chrome、微信…」 | <10ms |
 | 「打开哔哩哔哩」 | 浏览器打开 B 站 | 网页后台弹出 |
 | 「搜索人工智能」 | 百度 / B 站搜 | ~0–80ms |
@@ -74,6 +75,7 @@ python live.py --once "下载何同学的最新视频，确认"  # 同句确认�
 | 「打开何同学的最新视频」 | 查 B 站接口 → 浏览器打开 | 1–2s |
 | 「下载何同学的最新视频」 | 先问「说确认我就下」→ 下载到 `~/Downloads/VoicePilot` | 确认后 2–4s |
 | 「今天天气怎么样」「人工智能会改变教育吗」 | 大模型流式回复：安静想，1.3s 没出字才说「让我想一下，请稍等。」；出第一句立刻播 | 首句 1.0–1.5s，兜底 3.5s |
+| 「现在几点了」「今天星期几」 | 本地直接答（不调模型、不开浏览器） | <10ms |
 | 「安静 / 别说了 / 不需要」 | 立刻停播并静默（再说 Hey Buddy 恢复） | <10ms |
 
 ## 对话节奏（自然节奏，2026-01-01 改）

@@ -23,11 +23,11 @@ think_max_s = 2.2
 # 关掉就回到纯聊天（不再动手）
 tools = true
 # 工具结果回传给模型继续推理：最多几轮 / 整个工具阶段的时间预算（秒）
-# 「打开微信→看未读消息」这类多步指令靠它；一轮太短会让模型只念「开着N个窗口」
-tool_rounds = 3
-tool_budget_s = 12.0
+# A 修订版：看→做→再看→done 多步循环；10 轮封顶 + 22 秒硬超时（见 fastcore._TASK_STATE）
+tool_rounds = 10
+tool_budget_s = 22.0
 # 看屏幕用的视觉模型（主模型 glm 不收图片）：read_screen 截图后交给它读成文字
-vision_model = "deepseek-v4.1-flash"
+vision_model = "glm-5.3-flash"
 vision_timeout_s = 25.0
 # 技能记忆：新指令第一次让模型拆步骤并做成，成功后存成模板（data/skills.json）；
 # 下次同类指令（换歌名/换措辞）本地直接跑，不再调模型。关掉 = 每次都问模型

@@ -116,6 +116,14 @@ def main() -> int:
     # 9) 空回复兜底：命令类句子没被模型答出来 → 本地直接做
     a = fastcore.promise_action("打开记事本")
     ok &= check("兜底 打开记事本", (a or {}).get("kind") == "open_app")
+    # 10) 问时间/日期 → 本地秒答，不调模型、不开浏览器
+    for t in ("现在几点了", "今天星期几", "今天几号"):
+        a = fastcore.match(t)
+        ok &= check("时间/日期快路径 " + t, (a or {}).get("kind") == "clock", str(a))
+    ok &= check("时间快路径有口头回复", "点" in fastcore.quick_reply({"kind": "clock", "_text": "现在几点了"}))
+    # 11) 关闭类指令不能被快路径抢成「打开软件」（以前「把记事本关掉」→ fast:open_app）
+    for t in ("把记事本关掉", "关掉记事本", "关闭记事本", "把微信最小化", "把记事本窗口最大化"):
+        ok &= check("关闭/窗口类不被打开抢 " + t, fastcore.match(t) is None)
     print("ALL PASS" if ok else "FAILED")
     return 0 if ok else 1
 

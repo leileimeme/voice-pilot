@@ -104,6 +104,7 @@ ACK = {
     "settings": "设置页打开了。",
     "volume": "调好了。",
     "lock": "锁上了。",
+    "clock": "",
     "mute": "好的，我安静。",
     "sleep": "好的，我暂停监听。",
     "cancel": "好的，取消。",
@@ -282,59 +283,71 @@ def open_app_by_name(name: str) -> dict:
 # 大模型可调用的本地动作（OpenAI tools 定义）。只放「说话即执行」的常用手，
 # 复杂/中风险操作（下载等）仍走 voice_ops 的确认流程。
 TOOL_SCHEMA = [
+    # ---- 本地动作（Win32/系统，安全、快）----
     {"type": "function", "function": {
-        "name": "open_app", "description": "在电脑上打开/启动一个软件，如 谷歌浏览器、微信、记事本、QQ、Steam 等",
+        "name": "open_app", "description": "打开/启动一个软件（谷歌浏览器、微信、记事本、QQ、Steam 等）",
         "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "软件名"}},
                        "required": ["name"]}}},
     {"type": "function", "function": {
-        "name": "open_url", "description": "用浏览器打开一个网址（如 https://www.baidu.com）",
+        "name": "open_url", "description": "用浏览器打开一个网址",
         "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {
         "name": "search", "description": "在网上搜索一个词（百度）",
         "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},
     {"type": "function", "function": {
-        "name": "desktop_apps", "description": "查看用户桌面上有哪些软件图标（用来回答/再打开）",
+        "name": "desktop_apps", "description": "查看桌面上有哪些软件图标",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
-        "name": "press_key", "description": "按一个键，如 enter/esc/tab/space/up/down/left/right",
-        "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}}},
+        "name": "volume", "description": "设置系统音量 0-100",
+        "parameters": {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}}},
+    # ---- 界面原语（Windows-MCP 执行层，只读/输入类，无高危工具）----
     {"type": "function", "function": {
-        "name": "hotkey", "description": "按组合键，如 [\"ctrl\",\"c\"]、[\"alt\",\"tab\"]、[\"win\",\"r\"]",
+        "name": "look", "description": "看屏幕：读当前前台窗口（或指定窗口）的界面控件清单，返回带编号的 [ref] 名字（类型，x,y）。点控件前先调它拿编号；不花视觉模型，约 0.7 秒",
+        "parameters": {"type": "object", "properties": {
+            "window": {"type": "string", "description": "可选：只看某个窗口（标题关键词，如 微信、记事本、抖音）"},
+            "max_items": {"type": "integer", "description": "最多返回几个控件，默认 25"}}}}},
+    {"type": "function", "function": {
+        "name": "click", "description": "点击鼠标左键。点 look 清单里的控件必须传 ref=编号；只有看截图后点非控件位置才传 x,y",
+        "parameters": {"type": "object", "properties": {
+            "ref": {"type": "integer", "description": "look 清单里的编号，如 12"},
+            "x": {"type": "integer"}, "y": {"type": "integer"},
+            "button": {"type": "string", "description": "left/right/middle，默认 left"}}}}},
+    {"type": "function", "function": {
+        "name": "type_text", "description": "往当前输入框输入一段文字（支持中文，先确保光标在输入框里）",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "press_key", "description": "按一个键：enter/esc/tab/space/backspace/up/down/left/right/pageup/pagedown/home/end 等",
+        "parameters": {"type": "object", "properties": {"key": {"type": "string"},
+                                                         "times": {"type": "integer"}}, "required": ["key"]}}},
+    {"type": "function", "function": {
+        "name": "hotkey", "description": "按组合键，如 ctrl+c、alt+tab、ctrl+v",
         "parameters": {"type": "object", "properties": {"keys": {"type": "array", "items": {"type": "string"}}},
                        "required": ["keys"]}}},
     {"type": "function", "function": {
-        "name": "type_text", "description": "在当前输入框/窗口里输入一段文字（支持中文）",
+        "name": "scroll", "description": "滚轮滚动一下：clicks 正数向上、负数向下（如 -3 向下 3 格）；可传 x,y 指定位置",
+        "parameters": {"type": "object", "properties": {"clicks": {"type": "integer"},
+                                                         "x": {"type": "integer"}, "y": {"type": "integer"}},
+                       "required": ["clicks"]}}},
+    {"type": "function", "function": {
+        "name": "scroll_n", "description": "连续刷/滚 N 次（本地循环，每格约 0.12 秒；刷视频、翻列表用它，比一次一次调 scroll 快得多）",
+        "parameters": {"type": "object", "properties": {"n": {"type": "integer", "description": "滚几次，1-30"},
+                                                         "down": {"type": "boolean", "description": "默认 true 向下，false 向上"}},
+                       "required": ["n"]}}},
+    {"type": "function", "function": {
+        "name": "input_and_send", "description": "在已聚焦的输入框里输入一句话并按回车发送（发消息最后一步用它；比 type_text + press_key 两步快）",
         "parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}},
-    {"type": "function", "function": {
-        "name": "look_window", "description": "看某个窗口里有哪些控件（按钮/输入框/列表项）和屏幕坐标，返回带编号的清单。要点某个控件前先调它，再用 click(ref=编号) 点；比截图快、不花视觉模型",
-        "parameters": {"type": "object", "properties": {
-            "window": {"type": "string", "description": "窗口标题关键词，如 微信、记事本、网易云音乐"},
-            "max_items": {"type": "integer", "description": "最多返回几个控件，默认 30"}},
-            "required": ["window"]}}},
-    {"type": "function", "function": {
-        "name": "click", "description": "点击鼠标左键。点 look_window 清单里的控件必须传 ref=编号（不要自己换算坐标）；只有看屏幕后要点击非控件位置才传 x,y",
-        "parameters": {"type": "object", "properties": {
-            "ref": {"type": "string", "description": "look_window 清单里的编号，如 '14'（点文件菜单就用清单里文件对应的编号）"},
-            "x": {"type": "integer"}, "y": {"type": "integer"}}}}},
     {"type": "function", "function": {
         "name": "list_windows", "description": "列出当前打开的窗口（标题和位置）",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
-        "name": "volume", "description": "设置系统音量（0-100）",
-        "parameters": {"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}}},
-    # 看屏幕（眼睛）：模型自己不能看图，所以 read_screen 内部用视觉模型读截图后回传文字结果。
-    # 「看一下微信/网页/屏幕上有什么」这类「看内容」的请求走这个，不要再拿 list_windows 硬答。
-    {"type": "function", "function": {
-        "name": "read_screen", "description": "看屏幕内容（截图后由视觉模型读图回答）。问「有没有未读消息/页面上写了什么/现在打开的是什么界面」时必须用它，而不是 list_windows",
+        "name": "screenshot", "description": "看截图（视觉模型读图）：look 的控件清单读不到内容（网页画布/内嵌页面/视频画面）时才用，每个任务最多 3 次",
         "parameters": {"type": "object", "properties": {
-            "question": {"type": "string", "description": "要在屏幕上找什么/回答什么，如「微信会话列表里哪些有未读红点」"},
-            "window": {"type": "string", "description": "可选：只看某个窗口（标题关键词，如 微信）"}},
+            "question": {"type": "string", "description": "要在图上找什么/回答什么"},
+            "window": {"type": "string", "description": "可选：只看某个窗口"}},
             "required": ["question"]}}},
     {"type": "function", "function": {
-        "name": "read_window_text", "description": "读取某个窗口里的文字（控件名/列表项，如微信会话列表、聊天记录标题）",
-        "parameters": {"type": "object", "properties": {
-            "window": {"type": "string", "description": "窗口标题关键词，如 微信"}},
-            "required": ["window"]}}},
+        "name": "done", "description": "任务做完了：调用它并给一句不超过 20 字的汇报，结束本轮",
+        "parameters": {"type": "object", "properties": {"reply": {"type": "string"}}, "required": ["reply"]}}},
 ]
 
 # 工具名 → fastcore 动作 kind（可以直接用 run() 或本地执行）
@@ -598,11 +611,11 @@ def look_window(window: str = "", max_items: int = 30) -> dict:
 def model_tool_content(r) -> str:
     """把工具结果压成给模型看的一段 JSON（<=1500 字）。
 
-    look_window 特殊处理：items 原始坐标表会占满 1500 字、把后面模型真正要读的
+    look 特殊处理：items 原始坐标表会占满 1500 字、把后面模型真正要读的
     [编号] 名字 清单（text）挤掉 → 模型拿不到编号只好猜坐标点空（实测 (180,120) 点偏）。
     所以只回 text 精简版。
     """
-    if isinstance(r, dict) and r.get("tool") == "look_window":
+    if isinstance(r, dict) and r.get("tool") in ("look", "look_window"):
         return json.dumps({
             "ok": r.get("ok"), "window": r.get("window"), "count": r.get("count"),
             "text": (r.get("text") or "")[:1200], "error": r.get("error"),
@@ -611,7 +624,11 @@ def model_tool_content(r) -> str:
 
 
 # 哪些工具「只读、不该被 promise_action 当动作」——不发命令，仅信息
-READ_ONLY_TOOLS = ("desktop_apps", "list_windows", "read_screen", "read_window_text", "look_window")
+READ_ONLY_TOOLS = ("desktop_apps", "list_windows", "look", "look_window", "screenshot",
+                   "read_screen", "read_window_text")
+
+# 决定性的「做完了」信号：模型调 done 即收工（防止它反复看窗口不收尾）
+DONE_TOOL = "done"
 
 
 def tool_action(call_name: str, args: dict):
@@ -625,9 +642,44 @@ def tool_action(call_name: str, args: dict):
         return None
 
 
+# 否定/纠正：「不是谷歌浏览器，你帮我打开微信吧」「不对，是记事本」→ 不能把被否掉的名字当目标
+_NEG_RE = re.compile(r"(?:不是|不用|别|不要|不打开|没让你|我说错|说错|不对|错了|而是|改成|换成)[^，。,.!！?？]{0,12}")
+
+# 界面/操作类动词：出现就说明用户要「在窗口里点/按/输入/滚/拖」，不是「打开软件」，
+# 一律交给大模型（用 look/click/type_text/scroll 去做），本地快路径不抢。
+_UI_VERB_RE = re.compile(r"(?:点击|点一下|点开|点下|按下|按一下|输入|打字|输进|"
+                         r"滚动|滚一下|滚到|刷一刷|刷刷|刷会儿|刷一会|往下翻|往下滑|上滑|下滑|"
+                         r"拖动|拖到|拖一下|勾选|选中|发消息|发个消息|发一条|发条|发给|发个|"
+                         r"告诉他|告诉她|回复|回消息|带话|登录|登入|扫码|截图|弹窗|对话框|"
+                         r"按钮|菜单|选项|输入框|列表|里面的|页面上|窗口里|界面上|"
+                         r"关掉|关闭|关一下|退出|最小化|最大化|还原|全屏)")
+
+# 纯本地命令（不涉及界面操作）：只有这些才走快路径，别的都交给大模型
+_CMD_ONLY = {
+    "lock": ("锁屏", "锁定电脑"),
+    "desktop_apps": ("桌面上有哪些软件", "桌面上有什么软件", "桌面有哪些软件"),
+}
+
+
+def _strip_correction(text: str) -> str:
+    """去掉「不是X / 不对 / 我说错了」这类否定纠正片段，只留用户最终要的那半句。
+    实测：「嗯嗯那个，我刚刚说错了，不是谷歌浏览器，你帮我打开微信吧」以前会命中 chrome.exe。"""
+    t = text or ""
+    if not _NEG_RE.search(t):
+        return t
+    parts = re.split(r"[，,。.；;！!?？\n]+", t)
+    keep = [p for p in parts if p and not _NEG_RE.search(p)]
+    return "，".join(keep) if keep else t
+
+
 def match(text: str) -> dict | None:
-    """把一句话解析成本地动作；本地不懂就返回 None（交给大模型）。"""
-    t = _norm(text)
+    """把一句话解析成本地动作；本地不懂就返回 None（交给大模型）。
+
+    只做「纯命令、零界面」的快路径：静音/锁屏/音量/搜索/打开软件/打开站点/设置/桌面软件。
+    凡是「在窗口里点、按、输入、滚、发消息」这类界面操作，一律交给大模型
+    （look → click/type_text/scroll → done），见 A 修订版。
+    """
+    t = _norm(_strip_correction(text))
     if not t:
         return None
 
@@ -646,6 +698,11 @@ def match(text: str) -> dict | None:
     if "锁屏" in t or "锁定电脑" in t:
         return {"kind": "lock"}
 
+    # 问时间/日期（本地直接答，毫秒级；不调模型、不开浏览器）
+    if any(k in t for k in ("几点了", "现在几点", "什么时间", "现在时间", "今天几号", "今天星期几",
+                             "星期几", "今天周几", "现在是哪天")):
+        return {"kind": "clock"}
+
     # 复合命令（打开微信然后看一下有没有未读）→ 整句给大模型多步做，别只做第一件事
     if _COMPOUND_RE.search(t):
         return None
@@ -659,15 +716,32 @@ def match(text: str) -> dict | None:
     if "小声" in t or "声音小" in t:
         return {"kind": "volume", "value": 20}
 
-    # 搜索（优先于「打开站点」：句子里有「搜索/搜/查看」时不只开首页）
-    # 但「打开网易云音乐搜周杰伦」这类「在软件里搜」不是网页搜索——那是软件界面里的操作，
-    # 交给学过的技能/大模型（本地只能开软件，搜不了它的界面）。
+    # 界面操作句（在窗口里点/按/输/滚/发消息）→ 不抢，交给大模型
+    if _UI_VERB_RE.search(t):
+        return None
+
+    # 社交/内容场景入口（「打开朋友圈」「刷视频」「看视频」「逛淘宝」）：不是「打开软件」，
+    # 是要在软件界面里点/滚/看 → 交给大模型（look → click → scroll_n）；快路径只认
+    # 「打开某软件/某网站」这种只开窗口的纯命令。
+    if any(k in t for k in ("朋友圈", "视频号", "刷视频", "刷抖音", "刷刷", "刷一会", "刷会儿",
+                            "看视频", "短视频", "小程序", "红包", "转账", "点赞", "评论")):
+        return None
+
+    # 「进入/切到/切回/切换到 + 软件/界面」= 要在窗口里操作/切窗口，不是「打开」→ 交给模型
+    if re.search(r"(?:进入|切到|切回|切换到).{0,8}(?:微信|qq|钉钉|浏览器|窗口|界面|页面|首页)", t):
+        return None
+
+    # 问句/聊天不抢去执行
+    if any(k in t for k in _CHAT_HINT) or "?" in t or "？" in t:
+        return None
+
+    # 搜索（优先于「打开站点」：句子里有「搜索/搜/查」时不只开首页）
+    # 但「打开网易云音乐搜周杰伦」这类「在软件里搜」不是网页搜索 → 交给大模型/技能。
     m = re.search(r"(?:搜索|搜一下|搜|查一下|查询)(.+?)(?:的视频|的文章|的账号|的视频?)?$", text or "")
     if m and ("搜" in t or "查" in t):
-        # 「搜一下今天的天气怎么样，给喳喳喳发个消息告诉他」：search 正则会把后半句一起吞掉，
-        # 后面的发消息动作直接丢了。q 里带发/告诉/消息 → 整句交给大模型多步做。
         q_raw = m.group(1)
-        if any(k in q_raw for k in ("给", "发个", "发消息", "发一条", "告诉他", "告诉她", "告诉", "消息", "聊", "回复")):
+        # 「搜一下今天的天气怎么样，给喳喳喳发个消息」：后半句还有动作 → 整句交模型
+        if any(k in text for k in ("给", "发个", "发消息", "发一条", "告诉", "消息", "回复")):
             return None
         if any(n in t for n in APPS) and not any(s in t for s in SITES):
             return None
@@ -678,61 +752,39 @@ def match(text: str) -> dict | None:
             site = "bilibili" if any(k in t for k in ("哔哩哔哩", "b站", "bilibili")) else "baidu"
             return {"kind": "search", "q": q, "site": site}
 
-    # 打开应用（必须排在「打开站点」之前：「打开谷歌浏览器」= 开 Chrome 程序，
-    # 不是开 google.com）。按名字长度从长到短匹配，避免「浏览器」抢走「谷歌浏览器」。
-    # 动词不再强制：用户常常只报软件名（「谷歌浏览器」「微信」），说「帮我/给我/请」
-    # 也一律当命令 —— 只要不是「想聊/问」类句子，命中软件名就直接去开。
+    # 打开应用（必须排在「打开站点」之前：「打开谷歌浏览器」= 开 Chrome 程序）。
+    # 只认「光说名字 / 打开+名字」的短命令（<=10 字 + 请求前缀），长句是会话式请求，
+    # 交给大模型，绝不抢。
     pre = _CMD_PREFIX.sub("", t)
     pre = _CMD_SUFFIX.sub("", pre)
-    if any(k in t for k in _CHAT_HINT):
-        return None      # 问句/聊天（「为什么X打不开」「你觉得…」）不抢去执行
-    # 界面动作句（「点击进入微信」「进入微信」「把微信登录上去」「点一下文件菜单」）：
-    # 不是「打开软件」，本地只认打开会误抢成 open_app —— 交给大模型看控件再点/输入。
-    if any(k in t for k in _UI_ACTION_HINT):
-        return None
     ask = any(k in t for k in ("打开", "启动", "运行", "开一下", "开个"))
-    # 「打开微信给喳喳喳发消息」「打开微信告诉他今天天气」：不是「打开软件」，
-    # 后面还有发消息的动作；快路径只认打开会抢走并丢掉后半句 → 整句交大模型。
-    if any(k in t for k in ("发消息", "发个消息", "发一条", "发给", "告诉他", "告诉她", "告诉", "回消息", "回复他", "回复她")):
-        return None
-    # 会话式追问（「帮我看一下微信有没有未读消息」「微信里有哪些聊天」）：不是「打开软件」，
-    # 必须交给大模型去查/去看；这里有软件名也不能抢成「打开它」。
-    if not ask and any(k in t for k in _FOLLOW_HINT) and any(n in t for n in APPS):
-        return None
-    for name in sorted(APPS, key=len, reverse=True):
-        if name in t and (ask or "打开" in t or "启动" in t or "运行" in t
-                          or _is_command_like(t, pre)):
-            return {"kind": "open_app", "cmd": APPS[name], "name": name}
+    if len(pre) <= 10 or ask:
+        for name in sorted(APPS, key=len, reverse=True):
+            if name in t and (ask or _is_command_like(t, pre)):
+                return {"kind": "open_app", "cmd": APPS[name], "name": name}
 
-    # 桌面快捷方式兜底：APPS 表没收的软件（QQ、Steam、炉石传说…）按桌面图标名开。
-    # 只认「光说名字 / 打开+名字」的短句（<=10 字），长句是会话式请求，交给大模型，
-    # 否则「看一下微信有没有未读消息」会被这里抢成「打开微信」。
-    if len(pre) <= 10 and not any(k in t for k in _CHAT_HINT):
+    # 桌面快捷方式兜底：APPS 表没收的软件（QQ、Steam…）按桌面图标名开（短句才认）
+    if len(pre) <= 10:
         w = find_shortcut(pre)
         if w:
             return {"kind": "open_app", "cmd": [w], "name": Path(w).stem}
 
-    # 查看桌面上有哪些软件（读桌面快捷方式，播报名字）
+    # 查看桌面上有哪些软件
     if "桌面" in t and any(k in t for k in ("软件", "应用", "程序", "图标", "有哪些")):
         return {"kind": "desktop_apps"}
 
-    # 打开设置页（也要排在站点前：「声音设置」不是网站）
+    # 打开设置页（排在站点前：「声音设置」不是网站）
     for name, uri in SETTINGS.items():
         if name in t and ("设置" in t or "打开" in t or "看" in t):
             return {"kind": "settings", "uri": uri, "name": name}
 
-    # 打开站点（「谷歌」这里只当网站 google.com；浏览器程序已被上面的应用规则抓走）
-    # 「去/上」开头或整句就是站点名（「哔哩哔哩」「打开知乎」）都算
+    # 打开站点
     for name, url in SITES.items():
         bare = (pre == name or pre.startswith(name)) and len(pre) <= len(name) + 1
         if name in t and ("打开" in t or "去" in t or "上" in t or "进" in t or bare):
             return {"kind": "open_url", "url": url, "name": name}
 
-    # 输入/写一句话到记事本
-    m = re.search(r"(?:写|输入)(?:一句|个|一下)?(.{1,60})", text or "")
-    if m and ("记事本" in t or "文本" in t):
-        return {"kind": "write_note", "text": m.group(1).strip("，。 ")}
-
+    # 输入/写一句话到记事本 → 交给大模型（要输入就得看窗口）
     return None
 
 
@@ -794,22 +846,15 @@ def _settle_after_open(timeout_s: float = 1.8) -> None:
             ws = mod.list_windows()
         except Exception:
             ws = []
-        # 优先「这次新冒出来的窗口」，没有再按标题含软件名找
-        for x in ws:
-            if x.get("hwnd") not in before and name and name in (x.get("title") or ""):
+        # 只认「这个软件名」的窗口：优先这次新冒出来的，其次已开着的同名窗口。
+        # 不去抓「任意新窗口」——实测会把别的程序（夸克浏览器等）抓到前台，后面 look 看错窗口。
+        cands = [x for x in ws if name and name in (x.get("title") or "")] if name else []
+        for x in cands:
+            if x.get("hwnd") not in before:
                 w = x
                 break
-        if w is None:
-            for x in ws:
-                if x.get("hwnd") not in before:
-                    w = x
-                    break
-        if w is None and name:
-            # 软件早就开着（open_app 只是把它调到前面）：没有新窗口，也按名字找已有窗口
-            for x in ws:
-                if name in (x.get("title") or ""):
-                    w = x
-                    break
+        if w is None and cands:
+            w = cands[0]
         if w is not None:
             break
         time.sleep(0.08)
@@ -822,14 +867,209 @@ def _settle_after_open(timeout_s: float = 1.8) -> None:
     st["t"] = 0.0          # 只等一次，避免后面每次按键都提窗
 
 
+# ---------------------------------------------------------------------------
+# 工具白名单（只认这 16 个；未列入的直接拒绝——评审 P0：禁 PowerShell/Registry/FileSystem/Process）
+# ---------------------------------------------------------------------------
+ALLOWED_TOOLS = tuple(x["function"]["name"] for x in TOOL_SCHEMA)
+# 每次任务内允许调用次数的硬上限（防模型打转）
+_VISION_BUDGET_PER_TASK = 3
+_TASK_STATE = {"vision_calls": 0, "task_id": 0, "started": 0.0, "sent_pairs": set()}
+_TASK_MAX_S = 22.0            # 整轮工具阶段硬上限（秒），超出即停
+
+
+def reset_task_budget(text: str = "") -> None:
+    """每次新任务开始时清视觉兜底计数（由 live.py 在 _run_tools_inner 开头调）。
+    text=用户原话：发送前校验目标会话、危险控件放行判断都用它。"""
+    _TASK_STATE["vision_calls"] = 0
+    _TASK_STATE["task_id"] = int(_TASK_STATE.get("task_id", 0)) + 1
+    _TASK_STATE["started"] = time.time()
+    _TASK_STATE["text"] = str(text or "")
+    _TASK_STATE["sent_pairs"] = set()
+
+
+def _take_send_once(target: str, body: str) -> bool:
+    """评审 P0：一个任务里同一「目标+内容」只允许真发一次（防超时/重试/模型打转造成重复发送）。
+    返回 True=这是第一次（放行）；False=已经发过（拦下）。登记发生在真正执行发送前。"""
+    key = (str(target or "").strip(), str(body or "").strip()[:120])
+    if not key[1]:
+        return True
+    pairs = _TASK_STATE.setdefault("sent_pairs", set())
+    if key in pairs:
+        return False
+    pairs.add(key)
+    return True
+
+
+def _task_text() -> str:
+    return str(_TASK_STATE.get("text") or "")
+
+
+def _clean_target(name: str) -> str:
+    """把「微信里叫文件传输助手的」「文件传输助手的」这类壳剥成联系人名。"""
+    n = str(name or "").strip("，。,.!！?？ ")
+    # 「在微信里发消息给 X」→ 取「给」后面的
+    m = re.search(r"(?:发消息|发个消息|发条消息|发消息给|发个消息给|发消息给叫)(?:给)?(.+)$", n)
+    if m:
+        n = m.group(1)
+    n = re.sub(r"^(?:微信|qq|QQ|钉钉)里?(?:的)?(?:叫)?", "", n).strip()
+    n = re.sub(r"^(?:叫)", "", n).strip()
+    n = re.sub(r"(?:发个?|发了?|说|转|带话|消息)$", "", n).strip()
+    n = re.sub(r"[的了个]$", "", n).strip()
+    if n not in ("文件传输助手", "文件助手") and n.startswith("文件传输助手"):
+        n = "文件传输助手"
+    return n
+
+
+def _send_target(text: str) -> str:
+    """从用户原话里抠出「发给谁」（只认明确的名字；抠不到返回空）。"""
+    t = str(text or "")
+    cands = []
+    # 1) 在微信里发消息给 X / 在微信里给 X 发消息
+    for rx in (
+        re.compile(r"(?:在)?(?:微信|qq|QQ|钉钉)里(?:发消息|发个消息|发条消息)?(?:给|跟|和|对)?([^，。,.!！?？\s]{1,14}?)(?:发|说|告诉|回|转|带话)"),
+        re.compile(r"发消息给(.{1,14}?)(?:说|告诉|发|，|,|$)"),
+        re.compile(r"(?:^|[，,。\s])(?:给|跟|对|和|向)([^，。,.!！?？\s]{1,14}?)(?:发|说|告诉|回|转|带话)"),
+        re.compile(r"(?:告诉|回复)([^，。,.!！?？\s]{1,14}?)(?:说|一句|一下|，|,|\s|$)"),
+    ):
+        m = rx.search(t)
+        if m:
+            cands.append(m.group(1))
+    _STOP = ("今天", "明天", "天气", "一下", "一句", "一声", "消息", "什么", "怎么样", "如何")
+    for raw in cands:
+        name = _clean_target(raw)
+        if not name or len(name) > 14:
+            continue
+        if name in ("他", "她", "它", "我", "你", "谁", "那边", "大家", "老王", "你"):
+            continue
+        # 「告诉喳喳喳今天天气不错」→ 名字只取前 2-6 个非停用字（真人昵称/备注一般 2-6 字）
+        cut = len(name)
+        for stop in _STOP:
+            i = name.find(stop)
+            if 0 < i < cut:
+                cut = i
+        name = name[:cut].strip()
+        if 1 <= len(name) <= 8:
+            return name
+    return ""
+
+
+def _send_allowed_any() -> bool:
+    """没写发给谁时，只允许「回复/回他一句」这种针对当前会话的发送。"""
+    t = _task_text()
+    return any(k in t for k in ("回复", "回他", "回她", "回一下", "回个", "回消息"))
+
+
+def task_time_left() -> float:
+    """本轮工具阶段还剩多少秒（给 live.py 的循环判硬上限用）。"""
+    st = _TASK_STATE.get("started") or 0.0
+    if not st:
+        return _TASK_MAX_S
+    return max(0.0, _TASK_MAX_S - (time.time() - st))
+
+
+def _wmcp():
+    """惰性导入 Windows-MCP 执行层适配器；不可用返回 None。"""
+    try:
+        import wmcp_exec
+        if wmcp_exec.available():
+            return wmcp_exec
+    except Exception:
+        pass
+    return None
+
+
+def _ui_timeout_guard():
+    """执行层没就绪时，给模型一个明确报错而不是崩溃。"""
+    return {"ok": False, "error": "执行层没就绪（Windows-MCP 隔离依赖缺失），先退回旧版 server：检查 .cache/wmcp_pkg"}
+
+
+def _call_local_windows() -> list:
+    try:
+        return _mcp_import().list_windows()
+    except Exception:
+        return []
+
+
+def _focus_after_open():
+    """刚开过软件 → 等它的窗口出现并切到前台（用 server 的 activate_window，快且已验证）。"""
+    _settle_after_open()
+
+
+_BROWSER_HINT = ("百度", "搜索", "必应", "google", "bing", "bilibili", "哔哩哔哩",
+                 "夸克", "chrome", "edge", "firefox", "抖音", "douyin", "淘宝", "京东")
+
+
+def _focus_after_nav(before: set, timeout_s: float = 2.5) -> None:
+    """open_url/search 打开网页后：等浏览器窗口出来并切到前台（不切的话截图/看屏幕还是旧窗口）。"""
+    try:
+        mod = _mcp_import()
+    except Exception:
+        return
+    deadline = time.time() + timeout_s
+    hwnd = None
+    while time.time() < deadline:
+        try:
+            ws = mod.list_windows()
+        except Exception:
+            ws = []
+        # 1) 这次新冒出来的窗口（标题带浏览器/搜索关键词的优先）
+        news = [w for w in ws if w.get("hwnd") not in before and (w.get("title") or "").strip()]
+        cands = [w for w in news if any(k in (w.get("title") or "").lower() for k in _BROWSER_HINT)]
+        if not cands:
+            cands = news
+        # 2) 没有新窗口：浏览器早就开着（只是被调到前面）→ 找最大的浏览器窗口
+        if not cands:
+            ex = [w for w in ws if any(k in (w.get("title") or "").lower() for k in _BROWSER_HINT)
+                  and (w.get("rect") or [0, 0, 0, 0])[0] > -10000]
+            ex.sort(key=lambda w: -int((w.get("rect") or [0, 0, 0, 0])[2]) * int((w.get("rect") or [0, 0, 0, 0])[3]))
+            cands = ex[:1]
+        if cands:
+            hwnd = cands[0].get("hwnd")
+            # 新窗口可能还没就绪（白屏）→ 多等一会儿再切
+            if hwnd in before:
+                pass
+            else:
+                break
+        time.sleep(0.12)
+    if hwnd is None:
+        return
+    try:
+        mod.activate_window(hwnd)
+        time.sleep(0.35)
+    except Exception:
+        pass
+
+
+def _win_bbox(title_kw: str) -> tuple[int, int, int, int] | None:
+    """按标题关键字找窗口矩形 (x,y,w,h)，给截图/视觉兜底用。"""
+    kw = (title_kw or "").strip().lower()
+    if not kw:
+        return None
+    try:
+        ws = _call_local_windows()
+    except Exception:
+        ws = []
+    cands = [w for w in ws if kw in (w.get("title") or "").lower() and (w.get("rect") or [0, 0])[0] > -10000]
+    if not cands:
+        return None
+    r = cands[0].get("rect") or [0, 0, 0, 0]
+    if int(r[2]) < 100 or int(r[3]) < 100:
+        return None
+    return int(r[0]), int(r[1]), int(r[2]), int(r[3])
+
+
 def run_tool(name: str, args: dict, cfg: dict | None = None) -> dict:
-    """执行大模型发来的工具调用。安全：只认白名单工具；结果回 ok/error。"""
+    """执行大模型发来的工具调用。安全：只认 ALLOWED_TOOLS 白名单；结果回 ok/error。"""
     t0 = time.time()
     a = args or {}
+    name = str(name or "")
+    if name not in ALLOWED_TOOLS:
+        return {"ok": False, "tool": name, "error": f"工具 {name} 不在白名单里，拒绝执行"}
     try:
+        # ---------- 本地动作（Win32/系统，快） ----------
         if name == "open_app":
             try:
-                _OPEN_STATE["before"] = {x.get("hwnd") for x in _mcp_import().list_windows()}
+                _OPEN_STATE["before"] = {x.get("hwnd") for x in _call_local_windows()}
             except Exception:
                 _OPEN_STATE["before"] = set()
             act = open_app_by_name(str(a.get("name", "")))
@@ -837,80 +1077,173 @@ def run_tool(name: str, args: dict, cfg: dict | None = None) -> dict:
             _OPEN_STATE["t"] = time.time()
             _OPEN_STATE["name"] = str(a.get("name", ""))
             r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
             return r
-        if name == "press_key":
-            _settle_after_open()
-            _mcp_import().press_key(str(a.get("key", "enter")), int(a.get("times", 1) or 1))
-            return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
-        if name == "hotkey":
-            _settle_after_open()
-            keys = a.get("keys") or []
-            _mcp_import().hotkey([str(k) for k in keys])
-            return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
-        if name == "type_text":
-            _settle_after_open()
-            _mcp_import().type_text(str(a.get("text", "")))
-            return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
-        if name == "look_window":
-            r = look_window(str(a.get("window") or ""), int(a.get("max_items", 30) or 30))
+        if name == "desktop_apps":
+            names = list_desktop_apps()
+            return {"ok": True, "tool": name, "apps": names, "count": len(names),
+                    "ms": round((time.time() - t0) * 1000)}
+        if name == "open_url":
+            before = {x.get("hwnd") for x in _call_local_windows()}
+            r = run({"kind": "open_url", "url": str(a.get("url", ""))})
+            if r.get("ok"):
+                _focus_after_nav(before)
             r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "search":
+            before = {x.get("hwnd") for x in _call_local_windows()}
+            r = run({"kind": "search", "q": str(a.get("q", "")), "site": "baidu"})
+            if r.get("ok"):
+                _focus_after_nav(before)
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "volume":
+            r = run({"kind": "volume", "value": int(a.get("value", 50))})
+            r["tool"] = name
+            return r
+        if name == "list_windows":
+            ws = _call_local_windows()
+            return {"ok": True, "tool": name, "windows": ws[:12], "count": len(ws),
+                    "ms": round((time.time() - t0) * 1000)}
+        if name == "done":
+            return {"ok": True, "tool": name, "reply": str(a.get("reply") or "")[:60],
+                    "ms": round((time.time() - t0) * 1000)}
+
+        # ---------- 界面原语（Windows-MCP 执行层） ----------
+        wm = _wmcp()
+        if name == "look":
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            r = wm.look(str(a.get("window") or ""), int(a.get("max_items", 25) or 25))
+            r["tool"] = "look"
             r["ms"] = round((time.time() - t0) * 1000)
             return r
         if name == "click":
-            mod = _mcp_import()
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
             ref = a.get("ref")
             if ref not in (None, ""):
-                rc = mod.ref_center(ref)
-                if not rc.get("ok"):
-                    return {"ok": False, "tool": name, "error": rc.get("error")}
-                x, y = rc["x"], rc["y"]
-                _settle_after_open()
-                mod.mouse_click(x, y, "left", 1)
-                return {"ok": True, "tool": name, "ref": str(ref), "name": rc.get("name"),
-                        "at": [x, y], "ms": round((time.time() - t0) * 1000)}
-            _settle_after_open()
-            _mcp_import().mouse_click(int(a.get("x", 0)), int(a.get("y", 0)), "left", 1)
-            return {"ok": True, "tool": name, "ms": round((time.time() - t0) * 1000)}
-        if name == "list_windows":
-            ws = _mcp_import().list_windows()
-            return {"ok": True, "tool": name, "windows": ws[:12], "count": len(ws),
-                    "ms": round((time.time() - t0) * 1000)}
-        if name == "read_screen":
-            question = str(a.get("question") or "")
+                try:
+                    ref_i = int(str(ref).strip().strip("[]#"))
+                except Exception:
+                    return {"ok": False, "tool": name, "error": f"ref 要是整数：{ref!r}"}
+                _cn = wm._node_name(ref_i)
+                if ("发送" in _cn and "文件" not in _cn):
+                    # 点「发送」按钮 = 发送动作：过发送校验（当前会话必须是用户说的那个人）
+                    _tt = _task_text()
+                    _tgt = _send_target(_tt)
+                    _msg_like = any(k in _tt for k in ("发消息", "发个消息", "发条", "告诉", "回复", "发给", "跟他说", "对他说"))
+                    if _msg_like or _tgt:
+                        _chk = wm.check_send_target(_tgt, allow_any=(not _tgt and _send_allowed_any()))
+                        if not _chk.get("ok"):
+                            return {"ok": False, "tool": name, "blocked": "send_target",
+                                    "error": _chk.get("error"),
+                                    "hint": "发送被拦下：当前窗口/输入框不是用户说的那个人，先确认会话再发"}
+                r = wm.click_ref(ref_i, button=str(a.get("button") or "left"),
+                                 times=int(a.get("times", 1) or 1), guard_text=_task_text())
+            else:
+                if a.get("x") is None or a.get("y") is None:
+                    return {"ok": False, "tool": name, "error": "要给 ref（look 清单编号）或者 x,y"}
+                r = wm.click_at(int(a["x"]), int(a["y"]))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "type_text":
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            r = wm.type_text(str(a.get("text", "")), a.get("x"), a.get("y"))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "press_key":
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            r = wm.press_key(str(a.get("key", "enter")), int(a.get("times", 1) or 1))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "hotkey":
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            r = wm.hotkey(list(a.get("keys") or []))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "scroll":
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            r = wm.scroll(int(a.get("clicks", 0)), a.get("x"), a.get("y"))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "scroll_n":
+            # 循环原语：本地一口气滚 N 次（刷视频 10 条 3~5s，不用模型一步步等）
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            n = max(1, min(30, int(a.get("n", 3) or 3)))
+            down = a.get("down", True)
+            if isinstance(down, str):
+                down = down.strip().lower() not in ("false", "0", "no", "up")
+            r = wm.scroll_n(n, down=bool(down))
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "input_and_send":
+            # 输入并发送原语：type_text + 回车一气呵成（发消息最后一步）
+            if wm is None:
+                return _ui_timeout_guard() | {"tool": name}
+            _focus_after_open()
+            _tt = _task_text()
+            _tgt = _send_target(_tt)
+            # 任务不是发消息（如记事本输入）但用户句子像「给X发…」→ 不校验目标，仅查焦点是输入框
+            _msg_like = any(k in _tt for k in ("发消息", "发个消息", "发条", "告诉", "回复", "发给", "跟他说", "对他说", "说一句"))
+            _body = str(a.get("text", ""))
+            if _msg_like and not _take_send_once(_tgt, _body):
+                return {"ok": False, "tool": name, "blocked": "duplicate_send",
+                        "error": "同一句话已经发过了，不要重复发送；直接 done 汇报即可"}
+            r = wm.input_and_send(_body, target=_tgt,
+                                  allow_any=(_msg_like and not _tgt and _send_allowed_any()))
+            if not r.get("ok") and r.get("blocked") == "send_target":
+                r["hint"] = ("发送被拦下：请先确认当前聊天窗口就是要发给的人"
+                             "（look 看窗口/输入框名字），再点会话/输入框重新发；不要重复盲发。")
+            r["tool"] = name
+            r["ms"] = round((time.time() - t0) * 1000)
+            return r
+        if name == "screenshot":
+            # 视觉兜底：限次（每任务 ≤3 次）；有 window 就截窗口区域
+            if int(_TASK_STATE.get("vision_calls", 0)) >= _VISION_BUDGET_PER_TASK:
+                return {"ok": False, "tool": name, "error": f"本轮看截图次数已用完（{_VISION_BUDGET_PER_TASK} 次），改用 look/click"}
+            _TASK_STATE["vision_calls"] = int(_TASK_STATE.get("vision_calls", 0)) + 1
+            if _wmcp() is None:
+                return _ui_timeout_guard() | {"tool": name}
             window = str(a.get("window") or "")
-            # 先试 UIA 文字（毫秒级、无网络）：控件里能读到会话名/未读数就不用等截图识图
-            if window and any(k in question for k in ("未读", "会话", "聊天", "列表", "消息")):
-                w = _find_window(window)
-                if w is not None:
-                    try:
-                        u = read_window_uia(window)
-                        if u.get("ok") and u.get("items"):
-                            un = u.get("unread") or []
-                            txt = ("窗口里这些会话有未读提示：" + "、".join(un)) if un else (
-                                "窗口里没看到未读提示。会话：" + "、".join(u["items"][:20]))
-                            r = {"ok": True, "tool": name, "source": "uia", "window": window,
-                                 "text": txt, "unread": un, "items": u["items"][:20],
-                                 "ms": round((time.time() - t0) * 1000)}
-                            return r
-                    except Exception:
-                        pass
-            r = read_screen(cfg, question, window)
-            r["tool"] = name
-            r["ms"] = round((time.time() - t0) * 1000)
-            return r
-        if name == "read_window_text":
-            r = read_window_uia(str(a.get("window") or ""))
-            r["tool"] = name
-            r["ms"] = round((time.time() - t0) * 1000)
-            return r
-        if name == "sleep":
-            time.sleep(max(0.0, min(2.0, float(a.get("seconds", 0.5)))))
-            return {"ok": True, "tool": name}
-        act = tool_action(name, a)
-        if act is not None:
-            r = run(act)
-            r["tool"] = name
-            return r
+            question = str(a.get("question") or "屏幕上有什么")
+            bbox = None
+            if window:
+                try:
+                    _wmcp().activate(window)
+                    time.sleep(0.15)
+                except Exception:
+                    pass
+                bbox = _win_bbox(window)
+            shot = _wmcp().screenshot(bbox)
+            if not shot.get("ok"):
+                return {"ok": False, "tool": name, "error": shot.get("error")}
+            q = (question + (f"\n（这是「{window}」窗口的截图，只根据图里内容回答）" if window else "\n（这是整屏截图，只根据图里内容回答）"))
+            v = vision_ask(cfg, shot["image_b64"], q)
+            if not v.get("ok"):
+                return {"ok": False, "tool": name, "error": v.get("error"), "text": ""}
+            return {"ok": True, "tool": name, "text": v["text"], "window": window or "屏幕",
+                    "ms": round((time.time() - t0) * 1000)}
         return {"ok": False, "tool": name, "error": f"未知工具 {name}"}
     except Exception as e:
         return {"ok": False, "tool": name, "error": str(e)[:160]}
@@ -959,6 +1292,8 @@ def run(action: dict) -> dict:
             names = list_desktop_apps()
             return {"ok": True, "kind": kind, "ms": round((time.time() - t0) * 1000),
                     "apps": names, "count": len(names)}
+        elif kind == "clock":
+            pass
         elif kind in ("mute", "sleep", "cancel"):
             pass
         else:
@@ -972,6 +1307,13 @@ def quick_reply(action: dict) -> str:
     kind = action.get("kind")
     if kind == "desktop_apps":
         return ""      # 由执行结果动态生成，见 desktop_reply
+    if kind == "clock":
+        import datetime
+        now = datetime.datetime.now()
+        _wd = "一二三四五六日"[now.weekday()]
+        if any(k in (action.get("_text") or "") for k in ("几号", "哪天", "星期", "周几")):
+            return f"今天{now.month}月{now.day}日，星期{_wd}。"
+        return f"现在是{now.hour}点{now.minute:02d}分。"
     return ACK.get(kind, ACK["unknown"])
 
 
