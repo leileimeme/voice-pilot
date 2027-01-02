@@ -61,6 +61,9 @@ _ACTION_WORDS = ("点", "按", "输", "输入", "写", "打开", "开一下", "�
                  "进入", "切换", "关闭", "退出", "最小化", "最大化", "拖动", "滚动", "选", "勾",
                  "发送", "发给", "回复", "搜索", "搜一下", "查一下", "下载", "保存", "粘贴", "复制")
 
+# 只是在「问/看」，没让动手：不触发必须动手守卫（「看看里面有哪些按钮」只要回答，不用点）
+_ASK_ONLY_RE = re.compile(r"(?:看看|看一下|看下|查看|有哪些|有什么|是什么|哪里|多少|几个|读一下|念一下)")
+
 
 def _user_wants_action(text: str) -> bool:
     """用户这句话是不是要「操作电脑」而不是纯聊天/提问。
@@ -69,6 +72,8 @@ def _user_wants_action(text: str) -> bool:
     if not t:
         return False
     if any(k in t for k in ("为什么", "怎么", "什么是", "你会", "你叫", "你好", "你觉得", "是什么")):
+        return False
+    if _ASK_ONLY_RE.search(t) and not any(k in t for k in ("点击", "点一下", "点开", "按一下", "输入", "写")):
         return False
     return any(k in t for k in _ACTION_WORDS)
 
