@@ -107,6 +107,7 @@ ACK = {
     "clock": "",
     "mute": "好的，我安静。",
     "sleep": "好的，我暂停监听。",
+    "offline": "好的，我先待命，需要时喊我。",
     "cancel": "好的，取消。",
     "unknown": "这个我需要想一想。",
 }
@@ -672,6 +673,57 @@ def _strip_correction(text: str) -> str:
     return "，".join(keep) if keep else t
 
 
+# 让助手「下线 / 待命 / 先休息」的口头说法（用户：什么时候下线由我说了算）。
+# 只在整句归一后等于这些词（或去掉客套前后缀后等于）才认，避免误伤「休息一下再说」类聊天。
+_OFFLINE_WORDS = ("下线", "休息", "去休息", "歇会", "歇着", "待命", "等待", "等一下", "等一会",
+                  "等着", "待着", "退下", "晚安", "这样", "不聊了",
+                  "拜拜", "再见", "关掉你", "关闭你", "下班")
+_OFFLINE_PRE = ("好的", "好了", "好吧", "行", "嗯", "那", "那个", "谢谢", "谢谢你", "可以", "没事",
+                "我不需要了", "不需要了", "不用了", "先", "你", "您", "请", "现在", "今天", "就", "去吧", "去")
+_OFFLINE_SUF = ("吧", "了", "呀", "啊", "一下", "一会", "一会儿", "好吗", "谢谢", "呗", "哦", "呢", "先")
+
+
+def _is_offline(t: str) -> bool:
+    """归一后的短句是不是「让助手下线/待命」：剥掉客套前后缀后落在词表里。"""
+    if not t or len(t) > 18:
+        return False
+    # 否定/提问/条件句不是「让它下线」：「你要下线了吗」「我不想休息」「先别下线」
+    if any(k in t for k in ("吗", "么", "要不要", "不想", "不休息", "别下", "不要下", "不下", "继续", "回来")):
+        return False
+    s = t
+    changed = True
+    while changed and s:
+        changed = False
+        for w in _OFFLINE_PRE:
+            if s.startswith(w) and len(s) > len(w):
+                s = s[len(w):]
+                changed = True
+                break
+        for w in _OFFLINE_SUF:
+            if s.endswith(w) and len(s) > len(w):
+                s = s[:-len(w)]
+                changed = True
+                break
+    return s in _OFFLINE_WORDS
+
+
+# 明确让「记住 / 忘掉」某件事：写入跨会话记忆（上线读一遍，不用重复说）
+_MEM_RE = re.compile(r"^(?:你|请|麻烦|帮我|你给我)?(?:要)?(?:记住|记一下|记下来?)[，,：: ]*(?P<v>.+)$")
+_FORGET_RE = re.compile(r"^(?:你|请)?(?:忘掉|忘记|忘了吧|删掉记忆)[，,：: ]*(?P<v>.+)$")
+
+
+def match_memory(text: str) -> dict | None:
+    """识别「记住… / 忘掉…」；不是这类话返回 None。"""
+    t = (text or "").strip().rstrip("。.！!？? ")
+    m = _MEM_RE.match(t)
+    if m and m.group("v").strip(" ，,"):
+        return {"kind": "remember", "text": m.group("v").strip(" ：:，,")}
+    m = _FORGET_RE.match(t)
+    if m and m.group("v").strip(" ，,"):
+        return {"kind": "forget", "text": m.group("v").strip(" ：:，,")}
+    return None
+
+
 def match(text: str) -> dict | None:
     """把一句话解析成本地动作；本地不懂就返回 None（交给大模型）。
 
@@ -693,6 +745,10 @@ def match(text: str) -> dict | None:
         else:
             kind = "sleep"
         return {"kind": kind}
+
+    # 下线 / 待命 / 先休息（用户口头决定什么时候让助手下线；说「你先下线/你先等待一下/晚安」等）
+    if _is_offline(t):
+        return {"kind": "offline"}
 
     # 锁屏
     if "锁屏" in t or "锁定电脑" in t:
@@ -1294,7 +1350,7 @@ def run(action: dict) -> dict:
                     "apps": names, "count": len(names)}
         elif kind == "clock":
             pass
-        elif kind in ("mute", "sleep", "cancel"):
+        elif kind in ("mute", "sleep", "offline", "cancel"):
             pass
         else:
             return {"ok": False, "error": f"未知动作 {kind}"}

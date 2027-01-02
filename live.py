@@ -12,8 +12,11 @@
      模型直接调 open_app/打开网页/搜索/按键/输入/点击/列窗口/调音量真的去做；
      模型只嘴上承诺（"我来帮你打开…"）或超时/空回复时，本地 promise_action 补做兜底。
   4. 流式规划：stream=True，拿到第一句就播（不等整段）；工具调用一到就算有结果。
-  5. 唤醒词：喊「Hey Buddy」才应答；说完一句后 25 秒内可继续说（免再喊）。
-  6. 静默：说「安静 / 别说了 / 不需要 / 不用了 / 闭嘴」立刻闭麦并闭嘴；再说 Hey Buddy 恢复。
+  5. 唤醒词：喊「Hey Buddy」才应答；唤醒一次后一直听着（常醒，followup_s=0），
+     直到用户口头说下线/待命/休息类话，或按板子 FLASH 键急停。
+  6. 静默：说「安静 / 别说了 / 不需要 / 不用了 / 闭嘴」立刻闭麦并闭嘴；说「你先下线 / 你先休息 /
+     待命 / 晚安」则进入待命（说句待命的话然后不再听）；再说 Hey Buddy 或按 FLASH 键恢复。
+     上线时自动读一遍记忆（data/memory.json）：用户让记住的事 + 最近聊过，避免重复说。
   7. 防自听：喇叭在播时麦克风静音门控，播完再等 0.45s 才重新听。
   8. 全程埋点：每句话记录 t_asr / t_ack / t_first_audio / t_actionable，输出 p50/p95。
 
@@ -41,6 +44,19 @@ sys.path.insert(0, str(ROOT / "mcp"))
 sys.path.insert(0, str(ROOT / "asr"))
 
 import fastcore  # noqa: E402
+
+
+def _memory_block() -> str:
+    """上线读一遍：把跨会话记忆（用户让记住的事 + 最近聊过）拼成一段系统提示。
+    没记忆就返回空串。任何异常都不影响主流程。"""
+    try:
+        import memory_store
+        s = memory_store.summary()
+        if not s:
+            return ""
+        return "【你记得的事（上次留下的，直接参考，别让用户重复说）】\n" + s
+    except Exception:
+        return ""
 
 
 def ops_window(cfg: dict) -> float:
@@ -196,6 +212,13 @@ def _is_stroll_text(text: str) -> bool:
     return any(k in t for k in _STROLL_HINT)
 
 
+def _system_prompt(tools: bool = False) -> str:
+    """系统提示 + 跨会话记忆（上线读一遍）。"""
+    base = SYSTEM_PROMPT_TOOLS if tools else SYSTEM_PROMPT
+    mem = _memory_block()
+    return (base + "\n\n" + mem) if mem else base
+
+
 def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = None,
                cancel=None, model: str | None = None, state: dict | None = None,
                peers: list | None = None, tools: list | None = None,
@@ -214,7 +237,7 @@ def llm_stream(cfg: dict, user_text: str, on_sentence, deadline: float | None = 
     body = {
         "model": model or lc["model"],
         "messages": messages if messages else [
-            {"role": "system", "content": SYSTEM_PROMPT_TOOLS if tools else SYSTEM_PROMPT},
+            {"role": "system", "content": _system_prompt(bool(tools))},
             {"role": "user", "content": user_text}],
         "max_tokens": lc.get("max_tokens", 60),
         "stream": True,
@@ -684,9 +707,9 @@ class LiveEngine:
         self.new_request()
         req_id = self._req_id
 
-        # 0) 静音/关闭（最高优先级：停播、清队、取消当前请求）
+        # 0) 静音/关闭/下线（最高优先级：停播、清队、取消当前请求）
         act = fastcore.match(text)
-        if act and act["kind"] in ("mute", "sleep", "cancel"):
+        if act and act["kind"] in ("mute", "sleep", "offline", "cancel"):
             self._cancel.set()
             self.stop_speaking()
             self.quiet = True
@@ -697,7 +720,10 @@ class LiveEngine:
             except Exception:
                 pass
             self.set_state("mute")
-            self.say(wk["silent_text"])
+            if act["kind"] == "offline":
+                self.say(fastcore.ACK.get("offline") or "好的，我先待命，需要时喊我。")
+            else:
+                self.say(wk["silent_text"])
             rec["path"] = act["kind"]
             rec["t_ack"] = round((time.time() - t_heard) * 1000)
             self._metric(rec)
@@ -708,6 +734,31 @@ class LiveEngine:
                     hook()
                 except Exception:
                     pass
+            return rec
+
+        # 0.2) 明确「记住… / 忘掉…」→ 写入跨会话记忆（上线读一遍用）
+        mem = fastcore.match_memory(text)
+        if mem:
+            got = 0
+            try:
+                import memory_store
+                if mem["kind"] == "remember":
+                    got = 1 if memory_store.add_fact(mem["text"]) else 0
+                else:
+                    got = memory_store.forget_fact(mem["text"])
+            except Exception:
+                got = 0
+            if mem["kind"] == "remember":
+                self.say("好的，我记住了。")
+            else:
+                self.say("好的，我忘了。" if got else "这件事我本来就没记。")
+            self.set_state("listen")
+            rec["path"] = "mem:" + mem["kind"]
+            rec["reply"] = "记住了" if mem["kind"] == "remember" else "忘了"
+            rec["t_ack"] = round((time.time() - t_heard) * 1000)
+            rec["t_first_audio"] = rec["t_ack"]
+            rec["t_actionable"] = rec["t_ack"]
+            self._metric(rec)
             return rec
 
         # 0.45) 同句确认：「下载何同学的最新视频，确认」→ 剥掉确认词再看
@@ -1051,6 +1102,12 @@ class LiveEngine:
         rec["sentences_played"] = first_audio["played"]
         # 返回时模型可能还在出字（只播了第一句就返回了），reply 记已收到的全部文本
         rec["reply"] = (meta.get("full") or winner.get("full") or winner.get("buf") or "")[:200]
+        try:
+            import memory_store
+            if rec["reply"]:
+                memory_store.note_exchange(text, rec["reply"])
+        except Exception:
+            pass
         rec["t_first_audio"] = first_audio["t"] if first_audio["played"] else None
         rec["t_first_sentence"] = first_audio["sent_t"]
         # t_actionable = 用户拿到完整第一句的时刻（没整句则取预算到点返回时刻）
@@ -1109,7 +1166,7 @@ class LiveEngine:
         except Exception:
             pass
         msgs: list = [
-            {"role": "system", "content": SYSTEM_PROMPT_TOOLS},
+            {"role": "system", "content": _system_prompt(True)},
             {"role": "user", "content": text},
             {"role": "assistant", "content": None, "tool_calls": [
                 {"id": f"call_{i}", "type": "function",
@@ -1385,6 +1442,13 @@ class LiveEngine:
                 rec["reply_overridden"] = True
             elif done_local:
                 rec["reply_overridden"] = True
+        # 跨会话记忆：记录本轮「用户说了什么 → 最后回复」（下次上线读得到，不用重复说）
+        try:
+            import memory_store
+            if rep:
+                memory_store.note_exchange(text, rep)
+        except Exception:
+            pass
         # 学会这次的做法（只学不靠固定编号、真收尾的）
         # 注意：done 也算「动过手」，但纯查询（只 look/list_windows/screenshot 然后 done）
         # 学到的是带具体结果的 reply（「开着微信、朋友圈…」），下次重复会念旧答案 → 不学。
@@ -1786,13 +1850,30 @@ class MicLoop:
             self.awake = False
             self.awake_until = 0.0
 
+    def _followup_until(self, now: float) -> float:
+        """唤醒后的免唤醒截止时间。followup_s<=0 表示「常醒」（一次唤醒后一直听，
+        只有说「安静/不需要」或按板子 FLASH 急停才退出），返回 0 当哨兵。"""
+        try:
+            sec = float(self.eng.cfg.get("wake", {}).get("followup_s", 0))
+        except Exception:
+            sec = 0.0
+        return (now + sec) if sec > 0 else 0.0
+
+    def _is_awake(self, now: float) -> bool:
+        """是否处于监听态：awake 且（常醒模式 或 仍在 followup 窗口内）。"""
+        if not self.awake:
+            return False
+        if self.eng.quiet:
+            return False
+        return self.awake_until == 0.0 or now < self.awake_until
+
     def _wake_up(self) -> None:
-        """唤醒（喊 Hey Buddy / 按板子键）：解除静默 + 打开 followup 窗口。"""
+        """唤醒（喊 Hey Buddy / 按板子键）：解除静默 + 进入监听（常醒时一直听）。"""
         self.eng.quiet = False
         self._muted_by_user = False
         self.awake = True
         now = time.time()
-        self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
+        self.awake_until = self._followup_until(now)
         self._await_until = now + float(self.eng.cfg["wake"].get("await_cmd_s", 4.0))
         self.eng.set_state("listen")
 
@@ -1808,14 +1889,20 @@ class MicLoop:
             if is_interrupt(text):
                 self.eng.stop_speaking()          # 先停，后面再说“好的，我安静”
                 self._silence_now()
-                self.eng.say(self.eng.cfg["wake"]["silent_text"])
+                try:
+                    _a = fastcore.match(text)
+                except Exception:
+                    _a = None
+                _say = (fastcore.ACK.get("offline") if (_a or {}).get("kind") == "offline"
+                        else self.eng.cfg["wake"]["silent_text"])
+                self.eng.say(_say)
                 print(f"[interrupt] {text}", flush=True)
                 return True
             now_a = time.time()
             if self.awake and now_a < self._await_until and text.strip():
                 self._await_until = 0.0
                 self.eng.stop_speaking()          # 别让「我在。」继续盖住用户
-                self.awake_until = now_a + float(self.eng.cfg["wake"]["followup_s"])
+                self.awake_until = self._followup_until(now_a)
                 print(f"[heard·唤醒即令] {text}", flush=True)
                 self.eng.handle(text, t_heard=t_heard, opts=dict(opts or {}))
                 return True
@@ -1845,7 +1932,7 @@ class MicLoop:
         if self.eng.quiet:
             print(f"[ignored·静默] {text}", flush=True)
             return False
-        if self.awake and now < self.awake_until:
+        if self._is_awake(now):
             # 自声回声：ASR 把刚播报的话又听回来（「我在」「好的我安静」…）→ 别当指令
             try:
                 if self.eng._is_echo(text):
@@ -1859,7 +1946,7 @@ class MicLoop:
                 self._pending_texts.append(text)
                 print(f"[queued·正在忙] {text}", flush=True)
                 return True
-            self.awake_until = now + float(self.eng.cfg["wake"]["followup_s"])
+            self.awake_until = self._followup_until(now)
             print(f"[heard] {text}", flush=True)
             self.eng.handle(text, t_heard=t_heard, opts=opts)
             return True
@@ -2098,7 +2185,7 @@ class MicLoop:
 
 
 # 播放中的「打断词」：只认这些明确的短词，别的不处理（避免把喇叭回声/用户自己在说话当命令）
-_INTERRUPT_WORDS = ("安静", "静默", "别说了", "闭嘴", "不需要", "不用了")
+_INTERRUPT_WORDS = ("安静", "静默", "别说了", "闭嘴", "不需要", "不用了", "停下", "暂停", "取消")
 
 # 话没说完的迹象：句末是连接词/停顿词（「我想让你…」「明天我…」）
 _TRAILING_OPENERS = ("然后", "就是", "那个", "我想", "我要", "帮我", "能不能", "可不可以",
@@ -2108,9 +2195,16 @@ _TRAILING_OPENERS = ("然后", "就是", "那个", "我想", "我要", "帮我",
 
 def is_interrupt(text: str) -> bool:
     t = re.sub(r"[\s，。,.!！?？、]", "", (text or "").lower())
-    if not t or len(t) > 6:
+    if not t or len(t) > 12:
         return False
-    return any(w in t for w in _INTERRUPT_WORDS)
+    if any(w in t for w in _INTERRUPT_WORDS):
+        return True
+    # 播报中也认「你先下线/待命/休息」类话
+    try:
+        a = fastcore.match(text)
+        return bool(a and a.get("kind") in ("offline", "sleep", "cancel"))
+    except Exception:
+        return False
 
 
 def bench() -> None:

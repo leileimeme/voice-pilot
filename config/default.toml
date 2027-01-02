@@ -51,7 +51,8 @@ fixed_rate = "+22%"
 words = [
   "hey buddy", "heybuddy", "hey buddy", "嘿 buddy", "嘿巴迪", "嗨 buddy", "hey 巴迪",
 ]
-followup_s = 25
+# 唤醒一次后持续监听，不再 N 秒后掉线（0 = 常醒；>0 = 兼容旧行为：说完一句后 N 秒内免唤醒）
+followup_s = 0
 # 不再用「好的，收到。」抢话：模型 1.3 秒内想好就直接答，超过才说 think_text
 ack_text = ""
 think_text = "让我想一下，请稍等。"

@@ -33,3 +33,6 @@ tts_cache/voices_demo/
 
 # 技能记忆（学到的都是本机运行产物，不进仓库）
 data/skills.json
+
+# 跨会话记忆（本机运行产物，不进仓库）
+data/memory.json

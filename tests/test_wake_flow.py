@@ -151,6 +151,55 @@ def main() -> int:
     r = loop.process_text("今天天气怎么样", time.time())
     ok &= check("未唤醒时返回 False 且不执行", r is False)
 
+    # 12) 常醒：唤醒一次后一直听，不再 25 秒掉线；只有说下线/待命词才退出
+    eng = make_eng()
+    got = []
+    eng.handle = lambda t, **kw: got.append(t) or {}
+    loop = live.MicLoop(eng)
+    loop._wake_up()
+    ok &= check("常醒：awake_until 哨兵为 0", loop.awake_until == 0.0, f"{loop.awake_until}")
+    for _ in range(3):
+        loop.process_text("打开记事本", time.time())
+    ok &= check("常醒：连续多条都听", got == ["打开记事本"] * 3, str(got))
+    import fastcore
+    for s in ("你先下线", "你先休息吧", "你先待命", "你先等待一下", "晚安", "好的，我不需要了，你先下线"):
+        a = fastcore.match(s)
+        ok &= check(f"下线词 → offline: {s}", (a or {}).get("kind") == "offline", str(a))
+    for s in ("不用了", "安静", "别说了"):
+        ok &= check(f"安静词仍是 mute: {s}", (fastcore.match(s) or {}).get("kind") == "mute")
+    for s in ("你要下线了吗", "先别下线", "帮我关掉这个窗口", "我们继续"):
+        ok &= check(f"不误伤: {s}", fastcore.match(s) is None, str(fastcore.match(s)))
+
+    # 13) 说「你先下线」→ 引擎静音 + 麦克风循环 awake 关掉；再喊 Hey Buddy 能恢复
+    eng = make_eng()
+    loop = live.MicLoop(eng)
+    loop._wake_up()
+    eng.quiet = True
+    loop.sync_silence_from_engine()
+    ok &= check("下线后 awake 关掉", loop.awake is False and eng.quiet is True)
+    loop.process_text("Hey Buddy", time.time())
+    ok &= check("下线后再说 Hey Buddy 能恢复", loop.awake is True and eng.quiet is False)
+
+    # 14) 上线读记忆：「记住…」写入后 summary 能读到
+    import memory_store
+    import tempfile
+    _old_store = memory_store.STORE
+    memory_store.STORE = Path(tempfile.mkdtemp()) / "memory.json"
+    try:
+        memory_store.clear()
+        ok &= check("空记忆 summary 为空", memory_store.summary() == "")
+        ok &= check("记住一条事实", memory_store.add_fact("我喜欢喝美式") is True)
+        memory_store.note_exchange("今天天气怎么样", "晴天，25 度。")
+        s = memory_store.summary()
+        ok &= check("summary 有事实和对话", "我喜欢喝美式" in s and "晴天" in s, s)
+        ok &= check("重复事实不重复记", memory_store.add_fact("我喜欢喝美式") is False)
+        ok &= check("忘掉事实", memory_store.forget_fact("美式") == 1 and "美式" not in memory_store.summary())
+        m = fastcore.match_memory("记住我喜欢喝美式")
+        ok &= check("match_memory 记住", (m or {}).get("kind") == "remember" and m.get("text") == "我喜欢喝美式", str(m))
+        ok &= check("match_memory 普通句 None", fastcore.match_memory("打开记事本") is None)
+    finally:
+        memory_store.STORE = _old_store
+
     print("ALL PASS" if ok else "SOME FAILED")
     return 0 if ok else 1
 
